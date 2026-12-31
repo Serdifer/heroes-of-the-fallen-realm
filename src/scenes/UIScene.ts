@@ -2,6 +2,7 @@ import Phaser from 'phaser';
 import { COLORS, GAME_HEIGHT, GAME_WIDTH } from '../config/gameConfig';
 import { LEVELS } from '../config/levels';
 import type { AbilityCooldownState, BossHudInfo, HeroResourceHud, HudSnapshot, TalentTierDef } from '../types/game';
+import { virtualInput, type InputDevice } from '../input/VirtualInput';
 import { audioManager } from '../utils/AudioManager';
 
 interface RetroSlotUI {
@@ -13,6 +14,15 @@ interface RetroSlotUI {
   wasOnCd: boolean;
   readyFlashMs: number;
 }
+
+/** Bottom-right reminder, per input device. The touch buttons are labelled on screen already. */
+const CONTROL_HINTS: Record<InputDevice, string> = {
+  mouse: 'A/D MOVE  SPC JUMP  LMB/J ATK  Q/W/E/R SKILLS  M MUSIC  H HERO',
+  gamepad: 'A JUMP  X ATK  B DASH  Y USE  LB/RB/LT/RT SKILLS  SELECT+X/Y/B TALENT',
+  touch: ''
+};
+
+const CONFIRM_LABEL: Record<InputDevice, string> = { mouse: 'SPACE', gamepad: 'A', touch: 'JUMP' };
 
 export class UIScene extends Phaser.Scene {
   private portrait!: Phaser.GameObjects.Image;
@@ -67,6 +77,8 @@ export class UIScene extends Phaser.Scene {
   private renderedSlotCount = 0;
   private slots: RetroSlotUI[] = [];
   private hintText!: Phaser.GameObjects.BitmapText;
+  private controlsHint!: Phaser.GameObjects.BitmapText;
+  private hintDevice: InputDevice = 'mouse';
 
   private talentContainer: Phaser.GameObjects.Container | null = null;
   private renderedTalentKey = '';
@@ -431,8 +443,8 @@ export class UIScene extends Phaser.Scene {
   }
 
   private buildBottomStaticHints(): void {
-    this.add
-      .bitmapText(GAME_WIDTH - 14, GAME_HEIGHT - 14, 'pixel_font', 'A/D MOVE  SPC JUMP  LMB/J ATK  Q/W/E/R SKILLS  M MUSIC  H HERO')
+    this.controlsHint = this.add
+      .bitmapText(GAME_WIDTH - 14, GAME_HEIGHT - 14, 'pixel_font', CONTROL_HINTS.mouse)
       .setOrigin(1, 0.5)
       .setScale(1.05)
       .setTint(0xa8bfd4)
@@ -705,7 +717,7 @@ export class UIScene extends Phaser.Scene {
     }
 
     this.stageText.setText(`ACT ${hud.levelIndex + 1}: ${hud.levelName}`);
-    this.roomText.setText(`ROOM: ${hud.roomCode}  ${hud.playerCountLabel}`);
+    this.roomText.setText(hud.coopLabel);
     this.foesText.setText(`FOES ${hud.enemiesDefeated}/${hud.totalEnemies}`);
     this.updateMuteVisuals(hud.muted);
 
@@ -750,8 +762,15 @@ export class UIScene extends Phaser.Scene {
 
     this.renderTalentPicker(hud.isDead || hud.isVictory ? null : hud.pendingTalentTier, hud.heroId);
 
+    const device = virtualInput.device;
+    if (device !== this.hintDevice) {
+      this.hintDevice = device;
+      this.controlsHint.setText(CONTROL_HINTS[device]);
+    }
+    const confirm = CONFIRM_LABEL[device];
+
     if (hud.interactHint) {
-      this.hintText.setVisible(true).setText(hud.interactHint);
+      this.hintText.setVisible(true).setText(device === 'gamepad' ? hud.interactHint.replace('[F]', '[Y]') : hud.interactHint);
     } else {
       this.hintText.setVisible(false);
     }
@@ -759,16 +778,16 @@ export class UIScene extends Phaser.Scene {
     if (hud.isDead) {
       this.overlayBox.setVisible(true);
       this.overlayTitle.setText('FALLEN IN BATTLE').setTint(0xff6b7f);
-      this.overlaySub.setText('PRESS SPACE TO RESPAWN');
+      this.overlaySub.setText(hud.respawnBlocked ? 'ALLIES STILL FIGHTING - HOLD ON' : `PRESS ${confirm} TO RESPAWN`);
     } else if (hud.isVictory) {
       this.overlayBox.setVisible(true);
       if (hud.hasNextLevel) {
         const nextLevel = LEVELS[hud.levelIndex + 1];
         this.overlayTitle.setText(`ACT ${hud.levelIndex + 1} CLEARED!`).setTint(0xffe47a);
-        this.overlaySub.setText(`PRESS SPACE FOR ACT ${hud.levelIndex + 2}: ${nextLevel ? nextLevel.name : 'NEXT'}`);
+        this.overlaySub.setText(`PRESS ${confirm} FOR ACT ${hud.levelIndex + 2}: ${nextLevel ? nextLevel.name : 'NEXT'}`);
       } else {
         this.overlayTitle.setText(`${hud.levelName} CONQUERED!`).setTint(0xffe47a);
-        this.overlaySub.setText('PRESS SPACE TO PLAY AGAIN');
+        this.overlaySub.setText(`PRESS ${confirm} TO PLAY AGAIN`);
       }
     } else {
       this.overlayBox.setVisible(false);

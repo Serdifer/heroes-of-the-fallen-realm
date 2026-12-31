@@ -1,4 +1,4 @@
-import { COLORS } from '../gameConfig';
+import { COLORS } from '../gameConfig.ts';
 import type { BossVariant } from '../../types/game';
 
 export interface BossSpec {

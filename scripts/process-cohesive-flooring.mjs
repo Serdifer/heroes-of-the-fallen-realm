@@ -2,9 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PNG } from 'pngjs';
 
-const ASSETS_DIR = 'C:\\Users\\david\\.gemini\\antigravity\\scratch\\heroes-of-the-fallen-realm\\public\\assets';
-const BACKUP_DIR = 'C:\\Users\\david\\.gemini\\antigravity\\scratch\\heroes-of-the-fallen-realm\\scripts\\backup_walls';
-const PREVIEW_PATH = 'C:\\Users\\david\\.gemini\\antigravity\\brain\\24e45b48-8528-4b2d-8c97-e6e566c7683d\\scratch\\floor_preview_l1.png';
+const ROOT = path.resolve(import.meta.dirname, '..');
+// Raw generator output is not versioned; point HOTFR_RAW_DIR at it to re-run this script.
+const RAW_DIR = process.env.HOTFR_RAW_DIR ?? path.join(ROOT, 'scripts/raw');
+
+const ASSETS_DIR = path.join(ROOT, 'public/assets');
+const BACKUP_DIR = path.join(ROOT, 'scripts/backup_walls');
+const PREVIEW_PATH = path.join(RAW_DIR, 'scratch/floor_preview_l1.png');
 
 const WALL_FILES = [
   'env_moss_wall.png',

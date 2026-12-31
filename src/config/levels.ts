@@ -1,6 +1,6 @@
 import type { TrackName } from '../systems/MusicSystem';
 import type { BossVariant, EnemyArchetype, EnemyType } from '../types/game';
-import { expandAllActsWithVerticality } from './expandLevels';
+import { expandAllActsWithVerticality } from './expandLevels.ts';
 
 export interface SolidFloorSpan {
   x: number;

@@ -1,7 +1,7 @@
 import Phaser from 'phaser';
 import { COLORS, HERO_DEMON_SCALE, HERO_NORMAL_SCALE } from '../config/gameConfig';
 import { SHADOW_HUNTER_CONFIG } from '../config/shadowHunter';
-import { getXpForLevel, TALENT_TIERS } from '../config/talents';
+import { TALENT_TIERS } from '../config/talents';
 import { audioSystem } from '../systems/AudioSystem';
 import { musicSystem } from '../systems/MusicSystem';
 import type { VFXSystem } from '../systems/VFXSystem';
@@ -11,36 +11,25 @@ import type {
   ShadowHunterConfig,
   TalentId,
   TalentTierDef,
-  UltimateChoice
 } from '../types/game';
+import { BaseHero } from './BaseHero';
 import type { Enemy } from './Enemy';
 import type { DamageKind, PlayableHero, PlayerInputState } from './Hero';
 
 export type { DamageKind, PlayerInputState };
 
-export class ShadowHunter extends Phaser.Physics.Arcade.Sprite implements PlayableHero {
+export class ShadowHunter extends BaseHero implements PlayableHero {
   public readonly heroId = 'shadow_hunter' as const;
   public readonly heroName = 'THE SHADOW HUNTER';
   public readonly cfg: ShadowHunterConfig = SHADOW_HUNTER_CONFIG;
 
-  public baseMaxHp: number;
-  public maxHp: number;
-  public hp: number;
-  public level = 1;
-  public xp = 0;
-  public bonusDamage = 0;
-  public ultimateChoice: UltimateChoice = 'none';
   public selectedTalents = new Set<TalentId>();
-  public facingRight = true;
-  public isDead = false;
 
-  private vfx: VFXSystem;
   private getEnemies: () => Enemy[];
   private getFloorTopAt: (x: number, refBottomY: number) => number | null;
 
   private coyoteTimerMs = 0;
   private jumpBufferTimerMs = 0;
-  private dropThroughTimerMs = 0;
   private demonAirJumpAvailable = false;
   private runSparkTimerMs = 0;
 
@@ -55,15 +44,8 @@ export class ShadowHunter extends Phaser.Physics.Arcade.Sprite implements Playab
   private qBufferMs = 0;
   private wBufferMs = 0;
   private eBufferMs = 0;
-  private comboCount = 0;
-  private comboTimerMs = 0;
-  private readonly comboMaxMs = 3200;
 
   private basicCooldownMs = 0;
-  private qCooldownMs = 0;
-  private wCooldownMs = 0;
-  private eCooldownMs = 0;
-  private rCooldownMs = 0;
 
   // Q — Dive
   private diveActiveMs = 0;
@@ -217,27 +199,6 @@ export class ShadowHunter extends Phaser.Physics.Arcade.Sprite implements Playab
     this.setAngle(0);
   }
 
-  public registerCombatHit(): void {
-    this.comboCount += 1;
-    this.comboTimerMs = this.comboMaxMs;
-  }
-
-  public getComboCount(): number {
-    return this.comboCount;
-  }
-
-  public getComboTimerRatio(): number {
-    return this.comboCount > 0 ? Phaser.Math.Clamp(this.comboTimerMs / this.comboMaxMs, 0, 1) : 0;
-  }
-
-  public hasTalent(id: TalentId): boolean {
-    return this.selectedTalents.has(id);
-  }
-
-  public getXpToNextLevel(): number {
-    return getXpForLevel(this.level);
-  }
-
   public getPendingTalentTier(): TalentTierDef | null {
     for (const tier of TALENT_TIERS) {
       if (this.level < tier.unlockLevel) continue;
@@ -299,10 +260,6 @@ export class ShadowHunter extends Phaser.Physics.Arcade.Sprite implements Playab
     return true;
   }
 
-  public isDropThroughActive(): boolean {
-    return this.dropThroughTimerMs > 0;
-  }
-
   public isPhasingThroughEnemies(): boolean {
     return (
       this.diveActiveMs > 0 ||
@@ -361,23 +318,6 @@ export class ShadowHunter extends Phaser.Physics.Arcade.Sprite implements Playab
 
   public getHeroResourceHud(): null {
     return null;
-  }
-
-  public heal(amount: number, showNumber = true): void {
-    if (this.isDead || amount <= 0) return;
-    const prev = this.hp;
-    this.hp = Math.min(this.maxHp, this.hp + amount);
-    const gained = this.hp - prev;
-    if (gained > 0 && showNumber) {
-      this.vfx.spawnDamageNumber(this.x, this.y - 24, gained, 'heal');
-    }
-  }
-
-  public reduceAllCooldowns(amountMs: number): void {
-    this.qCooldownMs = Math.max(0, this.qCooldownMs - amountMs);
-    this.wCooldownMs = Math.max(0, this.wCooldownMs - amountMs);
-    this.eCooldownMs = Math.max(0, this.eCooldownMs - amountMs);
-    this.rCooldownMs = Math.max(0, this.rCooldownMs - amountMs);
   }
 
   public respawnAt(x: number, y: number): void {

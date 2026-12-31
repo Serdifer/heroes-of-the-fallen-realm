@@ -11,8 +11,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+const ROOT = path.resolve(import.meta.dirname, '..');
+
 const SAMPLE_RATE = 22050;
-const ROOT = 'C:\\Users\\david\\.gemini\\antigravity\\scratch\\heroes-of-the-fallen-realm';
 const PUBLIC_AUDIO = path.join(ROOT, 'public', 'audio');
 const DEFAULT_OUT = path.join(ROOT, 'scripts', 'test-audio-out');
 

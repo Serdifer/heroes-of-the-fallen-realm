@@ -3,9 +3,13 @@ import path from 'node:path';
 import jpeg from 'jpeg-js';
 import { PNG } from 'pngjs';
 
-const SRC_DIR = 'C:\\Users\\david\\.gemini\\antigravity\\brain\\24e45b48-8528-4b2d-8c97-e6e566c7683d\\scratch\\uploaded_sprites_phase2';
-const OUT_DIR = 'C:\\Users\\david\\.gemini\\antigravity\\scratch\\heroes-of-the-fallen-realm\\public\\assets';
-const BACKUP_HERO_6F = 'C:\\Users\\david\\.gemini\\antigravity\\scratch\\heroes-of-the-fallen-realm\\scripts\\backup_heroes_6f';
+const ROOT = path.resolve(import.meta.dirname, '..');
+// Raw generator output is not versioned; point HOTFR_RAW_DIR at it to re-run this script.
+const RAW_DIR = process.env.HOTFR_RAW_DIR ?? path.join(ROOT, 'scripts/raw');
+
+const SRC_DIR = path.join(RAW_DIR, 'scratch/uploaded_sprites_phase2');
+const OUT_DIR = path.join(ROOT, 'public/assets');
+const BACKUP_HERO_6F = path.join(ROOT, 'scripts/backup_heroes_6f');
 
 function loadImage(fullPath) {
   const buf = fs.readFileSync(fullPath);

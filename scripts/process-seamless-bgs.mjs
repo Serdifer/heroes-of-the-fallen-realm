@@ -2,8 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { PNG } from 'pngjs';
 
-const ASSETS_DIR = 'C:\\Users\\david\\.gemini\\antigravity\\scratch\\heroes-of-the-fallen-realm\\public\\assets';
-const BACKUP_DIR = 'C:\\Users\\david\\.gemini\\antigravity\\scratch\\heroes-of-the-fallen-realm\\scripts\\backup_bgs';
+const ROOT = path.resolve(import.meta.dirname, '..');
+
+const ASSETS_DIR = path.join(ROOT, 'public/assets');
+const BACKUP_DIR = path.join(ROOT, 'scripts/backup_bgs');
 
 function clampByte(v) {
   return Math.max(0, Math.min(255, Math.round(v)));

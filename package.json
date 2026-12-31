@@ -2,24 +2,33 @@
   "name": "heroes-of-the-fallen-realm",
   "version": "0.1.0",
   "private": true,
-  "description": "Heroes of the Fallen Realm — Cooperative 2D fantasy action platformer (Phase 1: Core Game & Shadow Hunter)",
+  "description": "Heroes of the Fallen Realm \u2014 cooperative 2D fantasy action platformer",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "server": "node server/index.mjs",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "validate:levels": "node scripts/validate-levels.mjs",
+    "test:sim": "node --test \"tests/sim/*.test.mjs\"",
+    "test:server": "node --test \"tests/server/*.test.mjs\"",
+    "test": "npm run typecheck && npm run validate:levels && npm run test:sim && npm run test:server",
+    "test:e2e": "npm run build && node --test \"tests/e2e/*.test.mjs\""
   },
   "dependencies": {
-    "phaser": "^3.88.2",
-    "socket.io": "^4.8.4",
-    "socket.io-client": "^4.8.4"
+    "socket.io": "^4.8.4"
   },
   "devDependencies": {
     "jpeg-js": "^0.4.4",
+    "phaser": "^3.88.2",
+    "playwright-core": "^1.66.1",
     "pngjs": "^7.0.0",
+    "socket.io-client": "^4.8.4",
     "typescript": "^5.7.2",
     "vite": "^6.0.11"
+  },
+  "engines": {
+    "node": ">=22.18"
   }
 }

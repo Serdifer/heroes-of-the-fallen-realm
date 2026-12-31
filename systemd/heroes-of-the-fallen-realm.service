@@ -1,0 +1,18 @@
+[Unit]
+Description=Heroes of the Fallen Realm (game + co-op server)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/heroes-of-the-fallen-realm
+# Optional overrides such as HOTFR_PORT=30310
+EnvironmentFile=-/etc/default/heroes-of-the-fallen-realm
+ExecStart=/usr/bin/docker compose up --detach --build --remove-orphans
+ExecStop=/usr/bin/docker compose down
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target
