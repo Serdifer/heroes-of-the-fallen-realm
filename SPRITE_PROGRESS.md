@@ -1,6 +1,6 @@
 # Heroes of the Fallen Realm — Sprite & Gameplay Progress Log
 
-Last Updated: `2026-12-31 16:24 +01:00` (Iteration 16 — Gameplay Pass #16 Boss Phase II Pulsing Frame Glow!)
+Last Updated: `2026-12-31 18:24 +01:00` (Iteration 18 — Gameplay Pass #18 Jump Takeoff & Drop-Through Dust Puffs!)
 
 ## Nano Banana Quota Status
 - **Last Run:** `2026-12-31 11:27 +01:00` — Generated **5 new assets** (all 4 Hero 6-frame action sheets + `env_rune_gate.png`) before hitting weekly `HTTP 429` (`resets in ~147h14m`, around `2027-01-06 14:41 +01:00`).
@@ -124,6 +124,11 @@ Last Updated: `2026-12-31 16:24 +01:00` (Iteration 16 — Gameplay Pass #16 Boss
 - **Nano Banana Quota:** Still in weekly `HTTP 429` cooldown (`resets ~2027-01-06 14:41 +01:00`); skipped image generation cleanly.
 - **Boss Phase II Pulsing Frame Glow (`src/scenes/UIScene.ts`):** Upgraded the Top-Center Boss HP bar frame to pulse smoothly in the boss's Phase II accent color once the boss enters Phase II, reverting cleanly to neutral stone border on Phase I / exit (zero Phaser tweens, zero camera shake).
 - **Verified:** `npm.cmd run build` (`tsc --noEmit && vite build`) exit code `0`, Vite dev server restarted.
+
+### Pass #18 — `2026-12-31 18:24 +01:00` (*Celeste* / *Hollow Knight* Platforming Juice)
+- **Nano Banana Quota:** Still in weekly `HTTP 429` cooldown (`resets ~2027-01-06 14:41 +01:00`); skipped image generation cleanly.
+- **Jump Takeoff & Drop-Through Dust Puffs (`src/scenes/GameScene.ts`):** Added deterministic foot dust bursts on jump takeoff (`vy < -120`) and one-way platform drop-through (`S + Space`) across all 5 heroes (zero Phaser tweens, zero camera shake).
+- **Verified:** `npm.cmd run build` (`tsc --noEmit && vite build`) exit code `0`, Vite dev server restarted, committed and pushed to `origin/main`.
 
 ### Ideas Queued for Next Hourly Passes
 - Priority [B]: Rune gate sprite (`env_rune_gate`) once quota resets ~`11:24 +01:00`

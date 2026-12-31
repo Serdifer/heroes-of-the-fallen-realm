@@ -2149,6 +2149,13 @@ export class GameScene extends Phaser.Scene {
       if (this.lastFallSpeedY > 280) {
         audioSystem.playLand(isHeavy);
       }
+    } else if (this.wasPlayerGrounded && !onGroundNow) {
+      // Celeste / Hollow Knight feel: crisp takeoff & drop-through dust puffs
+      if (pBody.velocity.y < -120) {
+        this.vfx.spawnBurst(this.player.x, pBody.bottom - 2, 0xd8e8f8, 5, 16);
+      } else if (this.player.isDropThroughActive()) {
+        this.vfx.spawnBurst(this.player.x, pBody.bottom - 2, 0xa8c0d8, 4, 12);
+      }
     }
     this.wasPlayerGrounded = onGroundNow;
     this.lastFallSpeedY = onGroundNow ? 0 : Math.max(this.lastFallSpeedY, pBody.velocity.y);
