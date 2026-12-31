@@ -16,14 +16,14 @@
     "test:e2e": "npm run build && node --test \"tests/e2e/*.test.mjs\""
   },
   "dependencies": {
-    "phaser": "^3.88.2",
-    "socket.io": "^4.8.4",
-    "socket.io-client": "^4.8.4"
+    "socket.io": "^4.8.4"
   },
   "devDependencies": {
     "jpeg-js": "^0.4.4",
+    "phaser": "^3.88.2",
     "playwright-core": "^1.66.1",
     "pngjs": "^7.0.0",
+    "socket.io-client": "^4.8.4",
     "typescript": "^5.7.2",
     "vite": "^6.0.11"
   },

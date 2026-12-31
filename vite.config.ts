@@ -51,6 +51,13 @@ export default defineConfig({
   },
   build: {
     target: 'es2022',
-    sourcemap: true
+    sourcemap: true,
+    // Phaser is ~1.5 MB and never changes between game updates: keep it in its own long-cached chunk.
+    chunkSizeWarningLimit: 1600,
+    rollupOptions: {
+      output: {
+        manualChunks: { phaser: ['phaser'] }
+      }
+    }
   }
 });

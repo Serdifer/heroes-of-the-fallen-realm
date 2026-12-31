@@ -1,0 +1,16 @@
+services:
+  hotfr:
+    build: .
+    image: heroes-of-the-fallen-realm:latest
+    restart: unless-stopped
+    ports:
+      # Host port is configurable; the container always listens on 3001.
+      - "${HOTFR_PORT:-30310}:3001"
+    environment:
+      # Only needed when the page is served from a different origin than this server.
+      CORS_ORIGIN: "${HOTFR_CORS_ORIGIN:-}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

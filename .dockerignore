@@ -1,0 +1,12 @@
+.git
+node_modules
+dist
+tools
+tests
+systemd
+scripts/raw
+scripts/backup_*
+scripts/test-audio-out
+*.md
+.env
+.env.*
