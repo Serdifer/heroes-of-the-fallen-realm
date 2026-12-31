@@ -3,9 +3,13 @@ import path from 'node:path';
 import jpeg from 'jpeg-js';
 import { PNG } from 'pngjs';
 
-const SRC_FILE = 'C:\\Users\\david\\.gemini\\antigravity\\brain\\24e45b48-8528-4b2d-8c97-e6e566c7683d\\.user_uploaded\\media_1798722678475_8181fe8f.jpg';
-const OUT_FILE = 'C:\\Users\\david\\.gemini\\antigravity\\scratch\\heroes-of-the-fallen-realm\\public\\assets\\shadow_hunter_demon_sheet.png';
-const BACKUP_FILE = 'C:\\Users\\david\\.gemini\\antigravity\\scratch\\heroes-of-the-fallen-realm\\scripts\\backup_heroes_6f\\shadow_hunter_demon_sheet_7f.png';
+const ROOT = path.resolve(import.meta.dirname, '..');
+// Raw generator output is not versioned; point HOTFR_RAW_DIR at it to re-run this script.
+const RAW_DIR = process.env.HOTFR_RAW_DIR ?? path.join(ROOT, 'scripts/raw');
+
+const SRC_FILE = path.join(RAW_DIR, '.user_uploaded/media_1798722678475_8181fe8f.jpg');
+const OUT_FILE = path.join(ROOT, 'public/assets/shadow_hunter_demon_sheet.png');
+const BACKUP_FILE = path.join(ROOT, 'scripts/backup_heroes_6f/shadow_hunter_demon_sheet_7f.png');
 
 const CELL_W = 156;
 const CELL_H = 136;

@@ -10,7 +10,8 @@
 import path from 'node:path';
 import esbuild from 'esbuild';
 
-const ROOT = 'C:\\Users\\david\\.gemini\\antigravity\\scratch\\heroes-of-the-fallen-realm';
+const ROOT = path.resolve(import.meta.dirname, '..');
+
 
 // Worst-case 5-Hero base jump metrics (zero abilities)
 const GRAVITY_Y = 1020;

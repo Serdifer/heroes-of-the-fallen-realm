@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const IN_WAV = 'C:\\Users\\david\\.gemini\\antigravity\\scratch\\heroes-of-the-fallen-realm\\scripts\\raw_voice.wav';
-const OUT_WAV = 'C:\\Users\\david\\.gemini\\antigravity\\scratch\\heroes-of-the-fallen-realm\\public\\assets\\you_are_not_prepared.wav';
+const ROOT = path.resolve(import.meta.dirname, '..');
+
+const IN_WAV = path.join(ROOT, 'scripts/raw_voice.wav');
+const OUT_WAV = path.join(ROOT, 'public/assets/you_are_not_prepared.wav');
 
 function readWav(filePath) {
   const buf = fs.readFileSync(filePath);
