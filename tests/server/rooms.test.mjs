@@ -11,11 +11,10 @@ test('normalizeRoomCode accepts 4-8 alphanumerics and uppercases them', () => {
   assert.equal(normalizeRoomCode(4812), null);
 });
 
-test('first player creates the room, becomes host and fixes the level', () => {
+test('first player creates the room and fixes the level', () => {
   const reg = new RoomRegistry();
   const a = reg.join('a', { roomCode: 'room1', heroId: 'frost_sorceress', levelIndex: 2 });
   assert.equal(a.ok, true);
-  assert.equal(a.room.hostId, 'a');
   assert.equal(a.room.levelIndex, 2);
   assert.equal(a.player.slot, 1);
   assert.equal(a.player.heroId, 'frost_sorceress');
@@ -43,12 +42,10 @@ test('a full target room does not evict the player from the current one', () => 
   assert.equal(reg.roomOf('d').code, 'MINE');
 });
 
-test('host migrates to the lowest slot and empty rooms are deleted', () => {
+test('freed slots are reused and empty rooms are deleted', () => {
   const reg = new RoomRegistry();
   for (const id of ['a', 'b', 'c']) reg.join(id, { roomCode: 'HOST' });
-  const left = reg.leave('a');
-  assert.equal(left.hostChanged, true);
-  assert.equal(left.room.hostId, 'b');
+  assert.equal(reg.leave('a').removed, false);
   assert.equal(reg.join('z', { roomCode: 'HOST' }).player.slot, 1, 'freed slot is reused');
   reg.leave('b');
   reg.leave('c');
@@ -77,6 +74,10 @@ test('updateState clamps numbers, ignores junk and filters fx', () => {
     flip: true,
     tex: 'x'.repeat(100),
     frame: 3,
+    vx: 9e9,
+    vy: 'fast',
+    facingRight: false,
+    phasing: true,
     dead: 'yes',
     fx: [
       ['spawnBurst', [10, 20, 0xff00ff, 6, 24]],
@@ -94,6 +95,11 @@ test('updateState clamps numbers, ignores junk and filters fx', () => {
   assert.equal(res.player.tex, '');
   assert.equal(res.player.frame, 3);
   assert.equal(res.player.dead, false);
+  assert.equal(res.player.vx, 5000);
+  assert.equal(res.player.vy, 0);
+  assert.equal(res.player.facingRight, false);
+  assert.equal(res.player.phasing, true);
+  assert.equal(res.player.placed, true);
   assert.deepEqual(res.fx, [['spawnBurst', [10, 20, 0xff00ff, 6, 24]]]);
   assert.equal(reg.updateState('nobody', { x: 1 }), null);
   assert.equal(reg.updateState('a', null), null);
@@ -105,7 +111,10 @@ test('setLevel only reports real changes with valid indexes', () => {
   assert.equal(reg.setLevel('a', 1), null);
   assert.equal(reg.setLevel('a', -1), null);
   assert.equal(reg.setLevel('a', 2.5), null);
-  assert.equal(reg.setLevel('a', 3).levelIndex, 3);
+  reg.updateState('a', { x: 10, y: 10 });
+  const room = reg.setLevel('a', 3);
+  assert.equal(room.levelIndex, 3);
+  assert.equal(room.players.get('a').placed, false, 'positions from the previous Act are discarded');
   assert.equal(reg.setLevel('ghost', 2), null);
 });
 

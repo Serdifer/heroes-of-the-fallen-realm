@@ -10,9 +10,13 @@ FROM node:24-alpine
 ENV NODE_ENV=production PORT=3001
 WORKDIR /app
 COPY package.json package-lock.json ./
-# Runtime only needs socket.io: Phaser and the client are already bundled into dist/.
+# Runtime only installs socket.io: Phaser and the client are already bundled into dist/.
 RUN npm ci --omit=dev && npm cache clean --force
 COPY server ./server
+# The enemy simulation is plain TypeScript shared with the client; Node runs it directly.
+COPY src/sim ./src/sim
+COPY src/config/levels.ts src/config/expandLevels.ts src/config/gameConfig.ts ./src/config/
+COPY src/config/bosses ./src/config/bosses
 COPY --from=build /app/dist ./dist
 USER node
 EXPOSE 3001

@@ -3,12 +3,16 @@ import http from 'node:http';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { Server } from 'socket.io';
-import { RELAYED_EVENTS, RoomRegistry, MAX_PLAYERS_PER_ROOM, createRateLimiter } from './rooms.mjs';
+import { WorldSim } from '../src/sim/world.ts';
+import { RoomRegistry, MAX_PLAYERS_PER_ROOM, createRateLimiter } from './rooms.mjs';
 
 const DIST_DIR = path.resolve(import.meta.dirname, '../dist');
 const ONE_YEAR_S = 31_536_000;
 const MAX_MESSAGES_PER_SECOND = 90;
 const MAX_EVENT_BYTES = 8 * 1024;
+const SIM_TICK_MS = 33;
+/** Enemy positions go out every other tick (~15 Hz); events go out every tick. */
+const SNAPSHOT_EVERY_TICKS = 2;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -158,10 +162,55 @@ export function createGameServer({ corsOrigin } = {}) {
 
   const broadcastRoomState = (room) => io.to(room.code).emit('room:state', registry.snapshot(room));
 
+  /** The room's enemy simulation for its current Act, created on first use. */
+  const simOf = (room) => {
+    if (!room.sim || room.sim.levelIndex !== room.levelIndex) room.sim = new WorldSim(room.levelIndex);
+    return room.sim;
+  };
+
+  const flushSimEvents = (room) => {
+    const events = room.sim?.drainEvents() ?? [];
+    if (events.length > 0) io.to(room.code).emit('sim:ev', { lv: room.levelIndex, ev: events });
+  };
+
+  let tickCount = 0;
+  let lastTickAt = Date.now();
+  const tick = () => {
+    const now = Date.now();
+    const dtMs = now - lastTickAt;
+    lastTickAt = now;
+    tickCount += 1;
+    for (const room of registry.rooms.values()) {
+      const sim = simOf(room);
+      for (const p of room.players.values()) {
+        if (!p.placed) continue;
+        sim.setPlayer({
+          id: p.id,
+          x: p.x,
+          y: p.y,
+          vx: p.vx,
+          vy: p.vy,
+          facingRight: p.facingRight,
+          dead: p.dead,
+          phasing: p.phasing
+        });
+      }
+      sim.step(dtMs);
+      flushSimEvents(room);
+      if (tickCount % SNAPSHOT_EVERY_TICKS === 0) {
+        io.to(room.code).volatile.emit('sim:snap', { lv: room.levelIndex, e: sim.snapshot() });
+      }
+    }
+  };
+  const tickTimer = setInterval(tick, SIM_TICK_MS);
+  tickTimer.unref();
+  httpServer.on('close', () => clearInterval(tickTimer));
+
   const announceLeave = (socket, left) => {
     if (!left) return;
     socket.leave(left.room.code);
     if (left.removed) return;
+    left.room.sim?.removePlayer(socket.id);
     socket.to(left.room.code).emit('player:leave', { id: socket.id });
     broadcastRoomState(left.room);
   };
@@ -202,13 +251,20 @@ export function createGameServer({ corsOrigin } = {}) {
       if (room) broadcastRoomState(room);
     });
 
-    socket.on('game:event', (event) => {
+    // A client that has just built the Act asks for everything it did not witness.
+    socket.on('sim:hello', (payload) => {
       if (!withinBudget()) return;
       const room = registry.roomOf(socket.id);
-      if (!room || event === null || typeof event !== 'object' || !RELAYED_EVENTS.has(event.t)) return;
-      // World snapshots are only authoritative when they come from the host.
-      if (event.t === 'world' && room.hostId !== socket.id) return;
-      socket.to(room.code).emit('game:event', { ...event, from: socket.id });
+      if (!room || payload?.lv !== room.levelIndex) return;
+      socket.emit('sim:full', { lv: room.levelIndex, state: simOf(room).fullState() });
+    });
+
+    socket.on('sim:cmd', (payload) => {
+      if (!withinBudget()) return;
+      const room = registry.roomOf(socket.id);
+      if (!room || payload?.lv !== room.levelIndex) return;
+      simOf(room).command(socket.id, payload.c);
+      flushSimEvents(room);
     });
 
     socket.on('disconnect', () => announceLeave(socket, registry.leave(socket.id)));

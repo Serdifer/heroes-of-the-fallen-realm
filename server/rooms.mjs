@@ -1,8 +1,8 @@
 /**
  * Co-op room bookkeeping. Pure logic with no socket or HTTP dependency so it can be unit tested.
  *
- * The server is a validating relay: every client simulates its own enemies, and the room only
- * tracks who is present, which player is host, and which Act the party is on.
+ * A room tracks who is present, which Act the party is on, and the latest
+ * state each client reported for its own hero. The enemy simulation lives in server/index.mjs.
  */
 
 export const MAX_PLAYERS_PER_ROOM = 3;
@@ -11,17 +11,8 @@ export const ROOM_CODE_PATTERN = /^[A-Z0-9]{4,8}$/;
 const HERO_IDS = new Set(['shadow_hunter', 'frost_sorceress', 'stone_guardian', 'demon_archer', 'tactical_ranger']);
 const MAX_LEVEL_INDEX = 63;
 const MAX_COORD = 100_000;
+const MAX_SPEED = 5000;
 const MAX_FX_PER_STATE = 24;
-
-/** Event types a client may relay to the rest of its room. */
-export const RELAYED_EVENTS = new Set([
-  'enemy:hit',
-  'enemy:dead',
-  'switch',
-  'boss:lock',
-  'boss:reset',
-  'world'
-]);
 
 /** @returns {string | null} canonical room code, or null when the input is not a valid code */
 export function normalizeRoomCode(raw) {
@@ -105,7 +96,7 @@ export class RoomRegistry {
     const left = current && current !== code ? this.leave(socketId) : null;
 
     if (!room) {
-      room = { code, levelIndex: cleanLevelIndex(payload?.levelIndex), hostId: socketId, players: new Map() };
+      room = { code, levelIndex: cleanLevelIndex(payload?.levelIndex), players: new Map() };
       this.rooms.set(code, room);
     }
 
@@ -116,7 +107,13 @@ export class RoomRegistry {
       heroId: cleanHeroId(payload?.heroId),
       x: 0,
       y: 0,
+      vx: 0,
+      vy: 0,
       flip: false,
+      facingRight: true,
+      phasing: false,
+      // Until the first state tick arrives the hero's position is unknown: keep it out of the fight.
+      placed: false,
       tex: '',
       frame: 0,
       hp: 1,
@@ -128,25 +125,15 @@ export class RoomRegistry {
     return { ok: true, room, player, left };
   }
 
-  /** @returns {{ room: object, removed: boolean, hostChanged: boolean } | null} */
+  /** @returns {{ room: object, removed: boolean } | null} removed is true when the room emptied and was deleted */
   leave(socketId) {
     const room = this.roomOf(socketId);
     this.membership.delete(socketId);
     if (!room) return null;
     room.players.delete(socketId);
-
-    if (room.players.size === 0) {
-      this.rooms.delete(room.code);
-      return { room, removed: true, hostChanged: false };
-    }
-
-    let hostChanged = false;
-    if (room.hostId === socketId) {
-      // Lowest slot inherits the host role so the choice is stable and predictable.
-      room.hostId = Array.from(room.players.values()).sort((a, b) => a.slot - b.slot)[0].id;
-      hostChanged = true;
-    }
-    return { room, removed: false, hostChanged };
+    if (room.players.size > 0) return { room, removed: false };
+    this.rooms.delete(room.code);
+    return { room, removed: true };
   }
 
   /** @returns {{ room: object, player: object, fx: unknown[] } | null} */
@@ -158,7 +145,12 @@ export class RoomRegistry {
     player.heroId = cleanHeroId(state.heroId, player.heroId);
     player.x = cleanNumber(state.x, player.x, -MAX_COORD, MAX_COORD);
     player.y = cleanNumber(state.y, player.y, -MAX_COORD, MAX_COORD);
+    player.vx = cleanNumber(state.vx, 0, -MAX_SPEED, MAX_SPEED);
+    player.vy = cleanNumber(state.vy, 0, -MAX_SPEED, MAX_SPEED);
     if (typeof state.flip === 'boolean') player.flip = state.flip;
+    if (typeof state.facingRight === 'boolean') player.facingRight = state.facingRight;
+    player.phasing = state.phasing === true;
+    player.placed = true;
     player.tex = cleanKey(state.tex, player.tex);
     player.frame = cleanNumber(state.frame, player.frame, 0, 4096);
     player.hp = cleanNumber(state.hp, player.hp, 0, 1_000_000);
@@ -174,13 +166,14 @@ export class RoomRegistry {
     if (!room || !Number.isInteger(rawLevelIndex) || rawLevelIndex < 0 || rawLevelIndex > MAX_LEVEL_INDEX) return null;
     if (room.levelIndex === rawLevelIndex) return null;
     room.levelIndex = rawLevelIndex;
+    // Positions reported so far belong to the previous Act.
+    for (const player of room.players.values()) player.placed = false;
     return room;
   }
 
   snapshot(room) {
     return {
       roomCode: room.code,
-      hostId: room.hostId,
       levelIndex: room.levelIndex,
       players: Array.from(room.players.values())
     };
