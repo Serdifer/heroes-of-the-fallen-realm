@@ -31,7 +31,8 @@ Every Act is expanded via `src/config/expandLevels.ts` to **`11,800–12,320px` 
 Optional boss stubs live in `src/entities/bosses/OptionalBossStubs.ts` (`Webweaver Queen`, `Garden Terror`, `Sun-Temple Guardian`).
 
 ### Multiplayer & Audio
-- **Single-port Co-op Server (`server/index.mjs`):** Serves both static `dist/` files and Socket.IO v4 rooms (max 3 players per 4-digit room code) on port `3001`, with a `/health` endpoint. In dev, `vite.config.ts` proxies `/socket.io` to `http://127.0.0.1:3001`.
+- **Single-port Co-op Server (`server/index.mjs` + `server/rooms.mjs`):** Serves static `dist/` files (gzip, conditional requests, immutable caching for hashed bundles and `?v=` sprites) and Socket.IO v4 rooms (max 3 players, 4-8 character room code taken from `?room=CODE`) on port `3001`, with a `/health` endpoint. In dev, `vite.config.ts` proxies `/socket.io` to `http://127.0.0.1:3001`.
+- **Co-op model (shared facts, local simulation):** every client simulates its own enemies, so attacks on the local hero need no round trip. The server is a validating, rate-limited relay; it tracks the room's host and current Act. Clients exchange `enemy:hit` / `enemy:dead` (keyed by `Enemy.netId`), `switch`, `boss:lock`, `boss:reset`, and the host restates world state every second (`world`) so late joiners catch up. Enemy positions are NOT synchronised. See section 3, invariant 11.
 - **Audio (`src/utils/AudioManager.ts`):** Browser autoplay unlock, ~600ms crossfading between 6 Act themes + Boss theme, `localStorage` persistence (`heroes_audio_prefs_v1`), Web Audio procedural synth fallbacks, and automatic optional `.mp3/.ogg/.wav` drop-in detection via `/audio/manifest.json` (`public/audio/README.md`).
 
 ---
@@ -45,8 +46,14 @@ Optional boss stubs live in `src/entities/bosses/OptionalBossStubs.ts` (`Webweav
 ├── tsconfig.json               # Strict TypeScript configuration
 ├── vite.config.ts              # Vite dev server (port 3000), /socket.io proxy, /audio/manifest.json plugin
 ├── SPRITE_PROGRESS.md          # Asset & hourly gameplay pass log (Nano Banana quota tracker)
+├── Dockerfile, compose.yaml    # Production image; compose publishes HOTFR_PORT (default 30310)
+├── systemd/                    # Unit + install.sh that run the compose project from /opt
 ├── server/
-│   └── index.mjs               # Single-port HTTP static server (dist/) + Socket.IO co-op server (port 3001)
+│   ├── index.mjs               # HTTP static server (dist/) + Socket.IO wiring; exports createGameServer()
+│   └── rooms.mjs               # Pure room registry: codes, slots, host migration, payload validation
+├── tests/
+│   ├── server/                 # node:test unit + socket integration tests
+│   └── e2e/                    # Chromium (playwright-core) co-op and per-hero tests
 ├── public/
 │   ├── assets/                 # 16-bit spritesheets, wide backgrounds, masonry tiles, props, icons, voice clip
 │   └── audio/                  # Optional drop-in .mp3/.ogg/.wav music tracks + README with prompts
@@ -66,6 +73,7 @@ Optional boss stubs live in `src/entities/bosses/OptionalBossStubs.ts` (`Webweav
     │   └── <heroName>.ts       # Per-hero stats, cooldowns, movement & damage configs (5 files)
     ├── entities/
     │   ├── Hero.ts             # PlayableHero interface
+    │   ├── BaseHero.ts         # Shared hero state: health, levelling, talents, combo, cooldowns
     │   ├── Enemy.ts            # Base enemy AI, archetypes, boss dormancy/reset, delayed HP trail bar
     │   ├── Interactable.ts     # CheckpointShrine & RealmPortal
     │   ├── <HeroName>.ts       # 5 hero entity implementations
@@ -81,7 +89,9 @@ Optional boss stubs live in `src/entities/bosses/OptionalBossStubs.ts` (`Webweav
     │   ├── AudioSystem.ts      # Combat SFX wrapper
     │   └── MusicSystem.ts      # Track types
     ├── net/
-    │   └── MultiplayerClient.ts # Lazy Socket.IO client connecting to window.location.origin (20 Hz sync)
+    │   ├── MultiplayerClient.ts # Lazy Socket.IO client: room, host, Act, typed CoopEvent protocol (20 Hz state)
+    │   ├── RemotePlayerRenderer.ts # Draws allies from their state ticks
+    │   └── fxRelay.ts          # Mirrors the local hero's VFX calls to allies
     └── utils/
         ├── AudioManager.ts     # Crossfading music engine + procedural Web Audio fallbacks
         └── *Gen.ts             # Procedural pixel-art texture generators / fallbacks
@@ -106,6 +116,12 @@ Optional boss stubs live in `src/entities/bosses/OptionalBossStubs.ts` (`Webweav
 9. **No Flat Untextured World Rectangles:** Use sprites or crisp lines/ellipses for shields, telegraphs, gates, and world props (e.g., never re-add boxy `shieldGraphic` rectangles on `obsidian_bulwark`).
 10. **Sprite Pipeline Conventions:** Process sheets with uniform per-sheet scaling, magenta chroma-keying, flush feet alignment, and bump `?v=N` cache-busting query params in `src/scenes/BootScene.ts` when replacing existing PNGs.
 
+11. **Co-op consistency:**
+    - Every enemy spawned from level data gets a stable `netId` (`e<index>` for `levelDef.enemies`, `<ambushId>:<index>` for ambush waves). Do not reorder those arrays at runtime. Boss-summoned minions are client-local (`netId = null`).
+    - Damage from the local simulation goes through `Enemy.takeDamage` (broadcast via `onDamaged`); damage from the network goes through `applyRemoteDamage` / `dieFromNetwork` and must never be re-broadcast. Wrap network-driven scene changes in `GameScene.fromNetwork()`.
+    - Solo play must not open a socket: `multiplayerClient` only connects when co-op is toggled on.
+    - New shared world state (anything two players must agree on) needs both a live event and a field in the host's `world` snapshot.
+
 ---
 
 ## 4. Dependencies & Installation
@@ -114,11 +130,12 @@ Optional boss stubs live in `src/entities/bosses/OptionalBossStubs.ts` (`Webweav
 - **Node.js** `>= 20` (tested on Node `v26.15.1`) and `npm`
 
 ### Runtime Dependencies (`dependencies`)
-- `phaser` (`^3.88.2`) — 2D game engine & Arcade Physics
-- `socket.io` (`^4.8.4`) — Co-op WebSocket server
-- `socket.io-client` (`^4.8.4`) — Co-op browser client
+- `socket.io` (`^4.8.4`) — Co-op WebSocket server (the only package the production image installs)
 
 ### Development Dependencies (`devDependencies`)
+- `phaser` (`^3.88.2`) — 2D game engine & Arcade Physics (bundled into `dist/`)
+- `socket.io-client` (`^4.8.4`) — Co-op browser client (bundled into `dist/`)
+- `playwright-core` — Drives the system Chromium in `tests/e2e/`
 - `typescript` (`^5.7.2`) — Strict typechecking (`tsc --noEmit`)
 - `vite` (`^6.0.11`) — Dev server & production bundler
 - `pngjs` (`^7.0.0`) — Sprite sheet processing scripts
@@ -129,8 +146,11 @@ Optional boss stubs live in `src/entities/bosses/OptionalBossStubs.ts` (`Webweav
 # 1. Install dependencies
 npm install
 
-# 2. Validate all 6 Acts (must pass with 0 errors, 0 warnings)
-node scripts/validate-levels.mjs
+# 2. Typecheck, validate all 6 Acts (0 errors, 0 warnings) and run the server tests
+npm test
+
+# 2b. Browser end-to-end tests (co-op with three clients, every hero); needs Chromium
+npm run test:e2e
 
 # 3. Typecheck and build production bundle into dist/
 npm run build
@@ -146,7 +166,12 @@ npm run server
 After running `npm run build` and `npm run server`, share port `3001` via:
 - **Cloudflare Quick Tunnel:** `cloudflared tunnel --url http://127.0.0.1:3001`
 - **Same Wi-Fi / LAN:** `http://<HOST-IPV4>:3001`
+- **Linux server (recommended):** `docker compose up --detach --build`, optionally `sudo systemd/install.sh`. See `README.md`.
 - **Permanent Hosting (Render / Railway):** Build command `npm run build`, Start command `npm run server`.
+
+The debug boss warp (`B`) and the `window.__HOTFR__` handle only exist on the dev server or with `?debug` in the URL.
+
+Asset pipeline scripts resolve paths from the repository root. Raw generator output is not versioned: point `HOTFR_RAW_DIR` at it (default `scripts/raw/`) to re-run a `process-*.mjs` script.
 
 *(Do NOT commit `node_modules/`, `dist/`, or local binaries under `tools/` — they are ignored in `.gitignore`.)*
 
@@ -155,7 +180,7 @@ After running `npm run build` and `npm run server`, share port `3001` via:
 ## 5. Git & Collaboration Workflow
 
 Every modification made to this repository MUST follow this workflow:
-1. Run `node scripts/validate-levels.mjs` if any level/platform/enemy spawn files changed.
+1. Run `npm test` (typecheck, level validator, server tests). Run `npm run test:e2e` when touching `src/net/`, `server/`, hero classes or `GameScene.ts`.
 2. Run `npm run build` (`tsc --noEmit && vite build`) and confirm exit code `0`.
 3. Stage and commit **each logical change in its own focused commit** on branch `main` (e.g., `feat:`, `fix:`, `docs:`, `art:`, `chore:`).
 4. **Push every commit to the GitHub remote (`git push origin main`).**
