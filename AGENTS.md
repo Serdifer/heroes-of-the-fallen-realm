@@ -25,14 +25,15 @@ Every Act is expanded via `src/config/expandLevels.ts` to **`11,800–12,320px` 
 | II | The Obsidian Sanctum | **Malakor** (Obsidian Overlord) | 1.98× Sword knight |
 | III | The Frozen Spire | **Vexara** (Glacial Archon) | 2.0× Frost caster |
 | IV | The Ashen Citadel | **The Infernal Behemoth** | 2.0× Magma demon beast (`InfernalBehemothBoss.ts`) |
-| V | The Haunted Crypt | **The Grave Keeper** | 1.98× Floating necromancer (`GraveKeeperBoss.ts`) |
-| VI | The Cursed Spire | **The Raven Lord** | 1.95× Blinking raven sorcerer (`RavenLordBoss.ts`) |
+| V | The Haunted Crypt | **The Grave Keeper** | 1.98× Floating necromancer (`GraveKeeperSim` in `src/sim/bosses.ts`) |
+| VI | The Cursed Spire | **The Raven Lord** | 1.95× Blinking raven sorcerer (`RavenLordSim` in `src/sim/bosses.ts`) |
 
-Optional boss stubs live in `src/entities/bosses/OptionalBossStubs.ts` (`Webweaver Queen`, `Garden Terror`, `Sun-Temple Guardian`).
+The optional bosses (`Webweaver Queen`, `Garden Terror`, `Sun-Temple Guardian`) have specs in `src/config/bosses/` and rigs in `src/sim/rigs.ts`; they use the generic boss AI in `EnemySim`.
 
 ### Multiplayer & Audio
 - **Single-port Co-op Server (`server/index.mjs` + `server/rooms.mjs`):** Serves static `dist/` files (gzip, conditional requests, immutable caching for hashed bundles and `?v=` sprites) and Socket.IO v4 rooms (max 3 players, 4-8 character room code taken from `?room=CODE`) on port `3001`, with a `/health` endpoint. In dev, `vite.config.ts` proxies `/socket.io` to `http://127.0.0.1:3001`.
-- **Co-op model (shared facts, local simulation):** every client simulates its own enemies, so attacks on the local hero need no round trip. The server is a validating, rate-limited relay; it tracks the room's host and current Act. Clients exchange `enemy:hit` / `enemy:dead` (keyed by `Enemy.netId`), `switch`, `boss:lock`, `boss:reset`, and the host restates world state every second (`world`) so late joiners catch up. Enemy positions are NOT synchronised. See section 3, invariant 11.
+- **Co-op model (server-run enemies, client-run heroes):** `src/sim/` is an engine-free simulation of enemies, bosses, ambushes, the boss encounter and rune switches. In co-op each room runs one `WorldSim` on the server (30 Hz; events every tick, positions at 15 Hz, full state on `sim:hello`); in solo the same class runs inside the tab. `GameScene` only talks to a `SimLink` and `Enemy` is a view. Heroes stay client-side: melee hits on a hero are decided by the simulation from reported positions, while projectiles and boss hazards are spawned by events and collided locally. Clients report their hits on enemies as commands. See section 3, invariant 11.
+- **Input (`src/input/`):** `VirtualInput` merges gamepad (polled every frame) and the DOM touch overlay (`TouchControls`, styled in `index.html`) into named buttons that scenes read next to their keyboard keys.
 - **Audio (`src/utils/AudioManager.ts`):** Browser autoplay unlock, ~600ms crossfading between 6 Act themes + Boss theme, `localStorage` persistence (`heroes_audio_prefs_v1`), Web Audio procedural synth fallbacks, and automatic optional `.mp3/.ogg/.wav` drop-in detection via `/audio/manifest.json` (`public/audio/README.md`).
 
 ---
@@ -49,11 +50,12 @@ Optional boss stubs live in `src/entities/bosses/OptionalBossStubs.ts` (`Webweav
 ├── Dockerfile, compose.yaml    # Production image; compose publishes HOTFR_PORT (default 30310)
 ├── systemd/                    # Unit + install.sh that run the compose project from /opt
 ├── server/
-│   ├── index.mjs               # HTTP static server (dist/) + Socket.IO wiring; exports createGameServer()
-│   └── rooms.mjs               # Pure room registry: codes, slots, host migration, payload validation
+│   ├── index.mjs               # HTTP static server (dist/) + Socket.IO wiring + per-room WorldSim tick; exports createGameServer()
+│   └── rooms.mjs               # Pure room registry: codes, slots, payload validation
 ├── tests/
+│   ├── sim/                    # node:test simulation tests (every enemy, every boss, encounter rules)
 │   ├── server/                 # node:test unit + socket integration tests
-│   └── e2e/                    # Chromium (playwright-core) co-op and per-hero tests
+│   └── e2e/                    # Chromium (playwright-core): co-op, per-hero, boss hazards, touch, gamepad
 ├── public/
 │   ├── assets/                 # 16-bit spritesheets, wide backgrounds, masonry tiles, props, icons, voice clip
 │   └── audio/                  # Optional drop-in .mp3/.ogg/.wav music tracks + README with prompts
@@ -74,22 +76,32 @@ Optional boss stubs live in `src/entities/bosses/OptionalBossStubs.ts` (`Webweav
     ├── entities/
     │   ├── Hero.ts             # PlayableHero interface
     │   ├── BaseHero.ts         # Shared hero state: health, levelling, talents, combo, cooldowns
-    │   ├── Enemy.ts            # Base enemy AI, archetypes, boss dormancy/reset, delayed HP trail bar
+    │   ├── Enemy.ts            # Enemy view: draws simulation snapshots, forwards hits/stuns, HP trail bar
     │   ├── Interactable.ts     # CheckpointShrine & RealmPortal
     │   ├── <HeroName>.ts       # 5 hero entity implementations
-    │   └── bosses/             # GraveKeeperBoss, InfernalBehemothBoss, RavenLordBoss, OptionalBossStubs
     ├── scenes/
     │   ├── BootScene.ts        # Preloads all spritesheets/images with ?v=N cache-busting & creates animations
     │   ├── TitleScene.ts       # Title screen
     │   ├── CharacterSelectScene.ts # Hero selector & co-op toggle/room code
     │   ├── GameScene.ts        # Core world loop, terrain, swept moving platforms, boss lockdown, camera
     │   └── UIScene.ts          # HUD: Player HP + trail, Boss HP + Phase II pulse, cooldown flashes, talents
+    ├── sim/                    # Engine-free simulation, imported by the client AND by Node (no Phaser, erasable TS only)
+    │   ├── world.ts            # WorldSim: players, enemies, ambushes, boss encounter, switches, commands
+    │   ├── enemySim.ts         # Enemy + generic boss AI, stats, damage rules
+    │   ├── bosses.ts           # Infernal Behemoth, Grave Keeper, Raven Lord
+    │   ├── rigs.ts             # Sprite rig data per enemy/boss
+    │   └── protocol.ts         # Snapshot, event and command types shared by both ends
+    ├── input/
+    │   ├── VirtualInput.ts     # Touch + gamepad buttons, last-used device
+    │   └── TouchControls.ts    # On-screen pad and buttons for phones/tablets
     ├── systems/
+    │   ├── BossHazards.ts      # Client-side boss attacks that persist in the world (spikes, ravens, mortars, tether)
     │   ├── VFXSystem.ts        # Deterministic activeFx pool (zero Phaser tweens, no-op cameraShake)
     │   ├── AudioSystem.ts      # Combat SFX wrapper
     │   └── MusicSystem.ts      # Track types
     ├── net/
-    │   ├── MultiplayerClient.ts # Lazy Socket.IO client: room, host, Act, typed CoopEvent protocol (20 Hz state)
+    │   ├── MultiplayerClient.ts # Lazy Socket.IO client: room, Act, hero state (20 Hz), sim messages
+    │   ├── SimLink.ts          # LocalSimLink (in-tab WorldSim) / RemoteSimLink (server)
     │   ├── RemotePlayerRenderer.ts # Draws allies from their state ticks
     │   └── fxRelay.ts          # Mirrors the local hero's VFX calls to allies
     └── utils/
@@ -117,17 +129,19 @@ Optional boss stubs live in `src/entities/bosses/OptionalBossStubs.ts` (`Webweav
 10. **Sprite Pipeline Conventions:** Process sheets with uniform per-sheet scaling, magenta chroma-keying, flush feet alignment, and bump `?v=N` cache-busting query params in `src/scenes/BootScene.ts` when replacing existing PNGs.
 
 11. **Co-op consistency:**
-    - Every enemy spawned from level data gets a stable `netId` (`e<index>` for `levelDef.enemies`, `<ambushId>:<index>` for ambush waves). Do not reorder those arrays at runtime. Boss-summoned minions are client-local (`netId = null`).
-    - Damage from the local simulation goes through `Enemy.takeDamage` (broadcast via `onDamaged`); damage from the network goes through `applyRemoteDamage` / `dieFromNetwork` and must never be re-broadcast. Wrap network-driven scene changes in `GameScene.fromNetwork()`.
-    - Solo play must not open a socket: `multiplayerClient` only connects when co-op is toggled on.
-    - New shared world state (anything two players must agree on) needs both a live event and a field in the host's `world` snapshot.
+    - `src/sim/` must stay runnable by plain Node: no Phaser, no DOM, explicit `.ts` import extensions, `import type` for types, and only erasable TypeScript (no enums, parameter properties or namespaces). Config it imports (`levels.ts`, `expandLevels.ts`, `gameConfig.ts`, `bosses/`) follows the same rules and is copied into the Docker runtime image.
+    - Enemy behaviour, health and anything two players must agree on belongs in `WorldSim`, reported through a `SimEvent` AND `fullState()` (late joiners only get the latter). Never decide it in `GameScene` or `Enemy`.
+    - Enemy ids are stable: `e<index>` for `levelDef.enemies`, `<ambushId>:<index>` for ambush waves, `m<n>` for minions. Do not reorder those arrays at runtime.
+    - `Enemy` is a view. It may predict (health, chill, stun) for responsiveness but the next snapshot wins.
+    - Solo play must not open a socket: it uses `LocalSimLink`, and `multiplayerClient` only connects when co-op is toggled on.
+    - New input goes through `virtualInput` buttons so keyboard, gamepad and touch stay equivalent.
 
 ---
 
 ## 4. Dependencies & Installation
 
 ### Requirements
-- **Node.js** `>= 20` (tested on Node `v26.15.1`) and `npm`
+- **Node.js** `>= 22.18` (native TypeScript type stripping; the server imports `src/sim/*.ts`) (tested on Node `v26.15.1`) and `npm`
 
 ### Runtime Dependencies (`dependencies`)
 - `socket.io` (`^4.8.4`) — Co-op WebSocket server (the only package the production image installs)
@@ -146,10 +160,10 @@ Optional boss stubs live in `src/entities/bosses/OptionalBossStubs.ts` (`Webweav
 # 1. Install dependencies
 npm install
 
-# 2. Typecheck, validate all 6 Acts (0 errors, 0 warnings) and run the server tests
+# 2. Typecheck, validate all 6 Acts (0 errors, 0 warnings) and run the simulation and server tests
 npm test
 
-# 2b. Browser end-to-end tests (co-op with three clients, every hero); needs Chromium
+# 2b. Browser end-to-end tests (co-op with three clients, every hero, bosses, touch, gamepad); needs Chromium
 npm run test:e2e
 
 # 3. Typecheck and build production bundle into dist/
@@ -180,7 +194,7 @@ Asset pipeline scripts resolve paths from the repository root. Raw generator out
 ## 5. Git & Collaboration Workflow
 
 Every modification made to this repository MUST follow this workflow:
-1. Run `npm test` (typecheck, level validator, server tests). Run `npm run test:e2e` when touching `src/net/`, `server/`, hero classes or `GameScene.ts`.
+1. Run `npm test` (typecheck, level validator, simulation and server tests). Run `npm run test:e2e` when touching `src/sim/`, `src/input/`, `src/net/`, `server/`, hero classes or `GameScene.ts`.
 2. Run `npm run build` (`tsc --noEmit && vite build`) and confirm exit code `0`.
 3. Stage and commit **each logical change in its own focused commit** on branch `main` (e.g., `feat:`, `fix:`, `docs:`, `art:`, `chore:`).
 4. **Push every commit to the GitHub remote (`git push origin main`).**
