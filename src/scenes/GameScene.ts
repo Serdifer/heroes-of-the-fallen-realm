@@ -349,7 +349,7 @@ export class GameScene extends Phaser.Scene {
     this.xpSfxCooldownMs = 0;
     this.checkpoint = { x: this.levelDef.spawn.x, y: this.levelDef.spawn.y };
 
-    this.physics.world.setBounds(0, 0, this.levelDef.worldWidth, this.levelDef.worldHeight + 120);
+    this.physics.world.setBounds(0, 0, this.levelDef.worldWidth, this.levelDef.worldHeight + 240, true, true, true, false);
     this.input.mouse?.disableContextMenu();
 
     this.buildBackdrop();
@@ -2196,12 +2196,21 @@ export class GameScene extends Phaser.Scene {
     this.updateAmbushArenas();
     this.syncMultiplayer(time);
 
-    if (this.player.y > this.levelDef.pitDeathY) {
+    if (pBody.bottom > this.levelDef.pitDeathY || this.player.y > this.levelDef.pitDeathY) {
       this.activeRidingPlatform = null;
       this.ridingMovingPlatform = false;
       this.player.takeDamage(Math.round(20 * Math.min(2.0, this.levelDef.difficultyMult)), this.player.x, 'hazard');
       if (!this.player.isDead) {
-        this.player.setPosition(this.checkpoint.x, this.checkpoint.y);
+        const activeAmbush = this.ambushArenas.find((a) => a.state === 'active');
+        const safeX =
+          activeAmbush && this.checkpoint.x < activeAmbush.def.minX
+            ? activeAmbush.def.minX + 60
+            : this.checkpoint.x;
+        const safeY =
+          activeAmbush && this.checkpoint.x < activeAmbush.def.minX
+            ? activeAmbush.def.floorY - 60
+            : this.checkpoint.y;
+        this.player.setPosition(safeX, safeY);
         pBody.setVelocity(0, 0);
         this.player.snapAboveSolidFloor();
         this.vfx.spawnBurst(this.player.x, this.player.y, COLORS.felGreen, 14, 28);
@@ -2210,6 +2219,10 @@ export class GameScene extends Phaser.Scene {
 
     for (const enemy of this.enemies) {
       if (!enemy.active || enemy.isDead) continue;
+      if (!enemy.isBoss && enemy.y > this.levelDef.pitDeathY + 40) {
+        enemy.takeDamage(enemy.maxHp * 10, 0, 0, false, true);
+        continue;
+      }
       if (this.bossEncounterState === 'locked' && !enemy.isBoss && !this.bossMinions.has(enemy)) {
         const eb = enemy.body as Phaser.Physics.Arcade.Body | null;
         if (eb) eb.setVelocityX(0);

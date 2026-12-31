@@ -326,7 +326,7 @@ export function expandAllActsWithVerticality(baseLevels: LevelDefinition[]): Lev
       ...lvl,
       worldWidth: newWorldWidth,
       worldHeight: newWorldHeight,
-      pitDeathY: newWorldHeight + 80,
+      pitDeathY: newWorldHeight - 30,
       spawn: { x: lvl.spawn.x, y: lvl.spawn.y + yShift },
       bossArena: {
         triggerX: arenaTriggerX,
