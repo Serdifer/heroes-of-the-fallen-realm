@@ -11,14 +11,6 @@ import { ACT_START_LEVELS, getEnemyXpReward } from '../config/talents';
 import { BOSS_SPECS } from '../config/bosses';
 import { DemonArcher } from '../entities/DemonArcher';
 import { Enemy } from '../entities/Enemy';
-import { GraveKeeperBoss } from '../entities/bosses/GraveKeeperBoss';
-import { InfernalBehemothBoss } from '../entities/bosses/InfernalBehemothBoss';
-import {
-  GardenTerrorBoss,
-  SunTempleGuardianBoss,
-  WebweaverQueenBoss
-} from '../entities/bosses/OptionalBossStubs';
-import { RavenLordBoss } from '../entities/bosses/RavenLordBoss';
 import { FrostSorceress } from '../entities/FrostSorceress';
 import type { PlayableHero, PlayerInputState } from '../entities/Hero';
 import { CheckpointShrine, RealmPortal } from '../entities/Interactable';
@@ -26,15 +18,16 @@ import { ShadowHunter } from '../entities/ShadowHunter';
 import { StoneGuardian } from '../entities/StoneGuardian';
 import { TacticalRanger } from '../entities/TacticalRanger';
 import { replayFx, tapVfx } from '../net/fxRelay';
-import { multiplayerClient, type CoopEvent, type FxCall } from '../net/MultiplayerClient';
+import { multiplayerClient, type FxCall } from '../net/MultiplayerClient';
+import { createSimLink, type SimLink } from '../net/SimLink';
 import { RemotePlayerRenderer } from '../net/RemotePlayerRenderer';
+import type { AmbushState, BossEncounterState, EnemyDef, EnemySnap, SimEvent, SimFullState } from '../sim/protocol';
+import { levelEnemyDefs } from '../sim/world';
 import { audioSystem } from '../systems/AudioSystem';
+import { BossHazards } from '../systems/BossHazards';
 import { VFXSystem } from '../systems/VFXSystem';
 import { audioManager } from '../utils/AudioManager';
 import type {
-  BossVariant,
-  EnemyArchetype,
-  EnemyType,
   HeroId,
   HudSnapshot,
   PlayerCarryoverState,
@@ -143,12 +136,11 @@ interface CrystalCacheRuntime {
 
 interface AmbushArenaRuntime {
   def: AmbushArenaDef;
-  state: 'waiting' | 'active' | 'cleared';
+  state: AmbushState;
   leftWall: Phaser.GameObjects.Rectangle | null;
   rightWall: Phaser.GameObjects.Rectangle | null;
   leftVis: Phaser.GameObjects.Image | null;
   rightVis: Phaser.GameObjects.Image | null;
-  enemies: Enemy[];
 }
 
 interface FallingIcicleRuntime {
@@ -186,10 +178,13 @@ export interface GameSceneInitData {
   heroId?: HeroId;
   levelIndex?: number;
   carryover?: PlayerCarryoverState;
+  /** Start here instead of the Act's entrance (used when the scene rebuilds mid-Act). */
+  spawnAt?: { x: number; y: number };
 }
 
 const DEBUG_KEYS = import.meta.env.DEV || new URLSearchParams(window.location.search).has('debug');
-const WORLD_SYNC_INTERVAL_MS = 1000;
+/** Enemy sound effects the simulation may ask for. */
+const SIM_SFX = new Set(['playSlash', 'playHit', 'playDash', 'playVault', 'playShadowForm', 'playEvade', 'playChime']);
 
 export class GameScene extends Phaser.Scene {
   private heroId: HeroId = 'shadow_hunter';
@@ -203,12 +198,11 @@ export class GameScene extends Phaser.Scene {
   private levelBoss: Enemy | null = null;
   private bossDefeated = false;
   private bossArenaBounds: { triggerX: number; minX: number; maxX: number; floorY: number } | null = null;
-  private bossEncounterState: 'idle' | 'clearing' | 'locked' | 'defeated' = 'idle';
+  private bossEncounterState: BossEncounterState = 'idle';
   private bossLeftWall: Phaser.GameObjects.Rectangle | null = null;
   private bossRightWall: Phaser.GameObjects.Rectangle | null = null;
   private bossLeftVis: Phaser.GameObjects.Image[] = [];
   private bossRightVis: Phaser.GameObjects.Image[] = [];
-  private bossMinions = new Set<Enemy>();
   private shrines: CheckpointShrine[] = [];
   private portal: RealmPortal | null = null;
   private projectiles: EnemyProjectile[] = [];
@@ -226,16 +220,13 @@ export class GameScene extends Phaser.Scene {
   private lavaPools: LavaPoolRuntime[] = [];
   private explosiveRings: ExplosiveRingRuntime[] = [];
 
-  // Co-op: every client simulates its own enemies; these keep the shared facts in step.
+  /** The enemy simulation: in this tab when solo, on the server in co-op. */
+  private sim!: SimLink;
+  private enemyById = new Map<string, Enemy>();
+  private bossHazards!: BossHazards;
   private remotePlayers!: RemotePlayerRenderer;
-  /** Net ids of enemies known to be dead in this Act, including ambush waves not spawned locally yet. */
-  private deadNetIds = new Set<string>();
-  /** True while applying a change that came from the network, so it is not echoed back. */
-  private applyingRemote = false;
   private pendingFx: FxCall[] = [];
-  private lastWorldSyncMs = 0;
-  /** After a wipe, ignore the host's 'boss fight running' flag until its snapshots have caught up. */
-  private ignoreBossSyncUntilMs = 0;
+  private spawnAt: { x: number; y: number } | null = null;
 
   private solidColliders!: Phaser.Physics.Arcade.StaticGroup;
   private oneWayColliders!: Phaser.Physics.Arcade.StaticGroup;
@@ -302,6 +293,7 @@ export class GameScene extends Phaser.Scene {
     this.heroId = data?.heroId ?? data?.carryover?.heroId ?? 'shadow_hunter';
     this.levelIndex = Phaser.Math.Clamp(data?.levelIndex ?? 0, 0, LEVELS.length - 1);
     this.carryoverState = data?.carryover ?? null;
+    this.spawnAt = data?.spawnAt ?? null;
   }
 
   public create(): void {
@@ -329,11 +321,8 @@ export class GameScene extends Phaser.Scene {
     this.lavaPools = [];
     this.explosiveRings = [];
     this.remotePlayers = new RemotePlayerRenderer(this);
-    this.deadNetIds.clear();
-    this.applyingRemote = false;
+    this.enemyById.clear();
     this.pendingFx = [];
-    this.lastWorldSyncMs = 0;
-    this.ignoreBossSyncUntilMs = 0;
     this.spores = [];
     this.enemiesDefeated = 0;
     this.isVictory = false;
@@ -352,13 +341,12 @@ export class GameScene extends Phaser.Scene {
     this.bossRightWall = null;
     this.bossLeftVis = [];
     this.bossRightVis = [];
-    this.bossMinions.clear();
     this.bossIntroShown = false;
     this.bossMusicActive = false;
     this.xpPopupAccum = 0;
     this.xpPopupTimerMs = 0;
     this.xpSfxCooldownMs = 0;
-    this.checkpoint = { x: this.levelDef.spawn.x, y: this.levelDef.spawn.y };
+    this.checkpoint = this.spawnAt ?? { x: this.levelDef.spawn.x, y: this.levelDef.spawn.y };
 
     this.physics.world.setBounds(0, 0, this.levelDef.worldWidth, this.levelDef.worldHeight + 120);
     this.input.mouse?.disableContextMenu();
@@ -368,6 +356,23 @@ export class GameScene extends Phaser.Scene {
     this.buildLandmarks();
     this.buildInteractiveMechanics();
     this.buildPlayer();
+    this.bossHazards = new BossHazards(this, this.vfx, {
+      getPlayer: () => this.player,
+      getEnemy: (id) => this.enemyById.get(id) ?? null,
+      getHero: (id) =>
+        id === this.sim.localId ? this.player : (multiplayerClient.getRemotePlayers().find((p) => p.id === id) ?? null),
+      isLocalPlayer: (id) => id === this.sim.localId,
+      spawnLavaPool: (x, groundY, dmg, ms) => this.spawnLavaPool(x, groundY, dmg, ms)
+    });
+    this.sim = createSimLink(
+      this.levelIndex,
+      {
+        onEvent: (event) => this.onSimEvent(event),
+        onSnapshot: (snaps) => this.onSimSnapshot(snaps),
+        onFull: (state) => this.onSimFull(state)
+      },
+      (fx) => replayFx(this.vfx, fx)
+    );
     this.buildEnemies();
     this.setupInputs();
     this.setupCamera();
@@ -383,13 +388,9 @@ export class GameScene extends Phaser.Scene {
     this.game.events.on('game:toggleMute', this.handleToggleMute, this);
     this.game.events.on('game:chooseTalent', this.handleChooseTalent, this);
     this.game.events.on('game:openHeroSelect', this.handleOpenHeroSelect, this);
-    multiplayerClient.setHandlers({
-      onEvent: (event) => this.applyCoopEvent(event),
-      onRemoteFx: (fx) => replayFx(this.vfx, fx)
-    });
 
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
-      multiplayerClient.setHandlers(null);
+      this.sim.dispose();
       this.bossMusicActive = false;
       audioManager.dispose(350);
       this.game.events.off('game:respawn', this.handleRespawn, this);
@@ -702,8 +703,7 @@ export class GameScene extends Phaser.Scene {
         leftWall: null,
         rightWall: null,
         leftVis: null,
-        rightVis: null,
-        enemies: []
+        rightVis: null
       });
     }
   }
@@ -864,32 +864,6 @@ export class GameScene extends Phaser.Scene {
     return false;
   }
 
-  private findContainingSolidSpan(x: number, surfaceY: number): SolidFloorSpan | null {
-    for (const r of this.solidFloorRects) {
-      if (x >= r.x && x <= r.x + r.w && Math.abs(r.y - surfaceY) <= 12) {
-        return r;
-      }
-    }
-    for (const r of this.solidFloorRects) {
-      if (x >= r.x && x <= r.x + r.w) return r;
-    }
-    return null;
-  }
-
-  private findContainingWalkableSpan(x: number, surfaceY: number): SolidFloorSpan | null {
-    for (const r of this.solidFloorRects) {
-      if (x >= r.x && x <= r.x + r.w && Math.abs(r.y - surfaceY) <= 12) {
-        return r;
-      }
-    }
-    for (const r of this.oneWayFloorRects) {
-      if (x >= r.x && x <= r.x + r.w && Math.abs(r.y - surfaceY) <= 12) {
-        return r;
-      }
-    }
-    return this.findContainingSolidSpan(x, surfaceY);
-  }
-
   private buildPlayer(): void {
     const floorLookup = (x: number, bottomY: number): number | null => this.getFloorTopAt(x, bottomY);
     const isSolidAt = (x: number, y: number): boolean => this.isPointInsideSolidTerrain(x, y);
@@ -971,119 +945,31 @@ export class GameScene extends Phaser.Scene {
     );
   }
 
-  private makeEnemyCallbacks() {
-    return {
-      onFireProjectile: (x: number, y: number, vx: number, vy: number, dmg: number) =>
-        this.spawnEnemyProjectile(x, y, vx, vy, dmg),
-      onSpawnShockwave: (x: number, groundY: number, dir: -1 | 1, speed: number, dmg: number, color: number) =>
-        this.spawnGroundShockwave(x, groundY, dir, speed, dmg, color),
-      onSummonMinion: (type: EnemyType, x: number, y: number) => this.summonBossMinion(type, x, y),
-      getAllies: () => this.enemies,
-      onSpawnFallingIcicle: (targetX: number, topY: number, groundY: number, dmg: number) =>
-        this.spawnFallingIcicle(targetX, topY, groundY, dmg),
-      onSpawnLavaPool: (x: number, groundY: number, dmg: number, durationMs: number) =>
-        this.spawnLavaPool(x, groundY, dmg, durationMs),
-      onApplyPlayerChill: (durationMs: number) => {
-        if (!this.player.isDead && !this.player.isPhasingThroughEnemies()) {
-          this.playerChillMs = Math.max(this.playerChillMs, durationMs);
-          this.vfx.spawnFloatingText(this.player.x, this.player.y - 46, 'CHILLED!', 0x7ceeff);
-        }
-      },
-      onSpawnExplosiveRing: (x: number, y: number, radius: number, dmg: number) =>
-        this.spawnExplosiveRing(x, y, radius, dmg),
-      onDamaged: (enemy: Enemy, amount: number, isCrit: boolean) => {
-        if (enemy.netId) {
-          multiplayerClient.sendEvent({ t: 'enemy:hit', lv: this.levelIndex, id: enemy.netId, dmg: amount, crit: isCrit });
-        }
-      },
-      onDeath: (dead: Enemy) => this.handleEnemyDeath(dead)
-    };
-  }
-
   private buildEnemies(): void {
     const ambushCount = this.levelDef.ambushArenas.reduce((acc, a) => acc + a.waves.length, 0);
     this.totalEnemies = this.levelDef.enemies.length + ambushCount;
-
-    this.levelDef.enemies.forEach((s, i) => {
-      const enemy = this.spawnEnemyInstance(s);
-      enemy.netId = `e${i}`;
-      if (enemy.isBoss) {
-        this.levelBoss = enemy;
-        if (this.bossArenaBounds) {
-          enemy.setBossDormant(true);
-          enemy.setArenaBounds(this.bossArenaBounds.minX + 20, this.bossArenaBounds.maxX - 20);
-        }
-      }
-    });
+    for (const def of levelEnemyDefs(this.levelDef)) {
+      const enemy = this.spawnEnemyView(def);
+      if (enemy.isBoss) this.levelBoss = enemy;
+    }
   }
 
-  private spawnEnemyInstance(s: {
-    type: EnemyType;
-    archetype?: EnemyArchetype;
-    x: number;
-    y: number;
-    patrol: number;
-    isBoss?: boolean;
-    bossVariant?: BossVariant;
-  }): Enemy {
-    const span = s.type === 'wisp' ? null : this.findContainingWalkableSpan(s.x, s.y);
-    const depthBonus = Phaser.Math.Clamp(s.x / Math.max(1, this.levelDef.worldWidth), 0, 1) * 0.25;
-    const opts = {
-      terrainMinX: span ? span.x : s.x - s.patrol,
-      terrainMaxX: span ? span.x + span.w : s.x + s.patrol,
-      isBoss: s.isBoss,
-      bossVariant: s.bossVariant,
-      archetype: s.archetype,
-      difficultyMult: this.levelDef.difficultyMult,
-      depthBonus
-    };
-    const surfY = span ? span.y : s.y;
-    const cbs = this.makeEnemyCallbacks();
-
-    let enemy: Enemy;
-    if (s.isBoss && s.bossVariant === 'infernal_behemoth') {
-      enemy = new InfernalBehemothBoss(this, s.type, s.x, surfY, s.patrol, this.vfx, cbs, opts);
-    } else if (s.isBoss && s.bossVariant === 'grave_keeper') {
-      enemy = new GraveKeeperBoss(this, s.type, s.x, surfY, s.patrol, this.vfx, cbs, opts);
-    } else if (s.isBoss && s.bossVariant === 'raven_lord') {
-      enemy = new RavenLordBoss(this, s.type, s.x, surfY, s.patrol, this.vfx, cbs, opts);
-    } else if (s.isBoss && s.bossVariant === 'webweaver_queen') {
-      enemy = new WebweaverQueenBoss(this, s.type, s.x, surfY, s.patrol, this.vfx, cbs, opts);
-    } else if (s.isBoss && s.bossVariant === 'garden_terror') {
-      enemy = new GardenTerrorBoss(this, s.type, s.x, surfY, s.patrol, this.vfx, cbs, opts);
-    } else if (s.isBoss && s.bossVariant === 'sun_temple_guardian') {
-      enemy = new SunTempleGuardianBoss(this, s.type, s.x, surfY, s.patrol, this.vfx, cbs, opts);
-    } else {
-      enemy = new Enemy(this, s.type, s.x, surfY, s.patrol, this.vfx, cbs, opts);
-    }
-
-    if (s.type !== 'wisp') {
-      this.physics.add.collider(enemy, this.solidColliders);
-      this.physics.add.collider(
-        enemy,
-        this.oneWayColliders,
-        undefined,
-        (enemyObj, platObj) => {
-          const eBody = (enemyObj as Enemy).body as Phaser.Physics.Arcade.Body;
-          const platBody = (platObj as Phaser.GameObjects.GameObject).body as Phaser.Physics.Arcade.StaticBody;
-          return eBody.velocity.y >= 0 && eBody.prev.y + eBody.height <= platBody.top + 10;
-        },
-        this
-      );
-    }
+  private spawnEnemyView(def: EnemyDef): Enemy {
+    const enemy = new Enemy(this, def, this.levelDef, this.vfx, (command) => this.sim.send(command));
     this.enemies.push(enemy);
+    this.enemyById.set(def.id, enemy);
     return enemy;
   }
 
-  private summonBossMinion(type: EnemyType, x: number, y: number): void {
-    const archetype: EnemyArchetype | undefined =
-      this.levelIndex === 4 && type === 'crawler' ? 'crypt_skeleton' : undefined;
-    const enemy = this.spawnEnemyInstance({ type, archetype, x, y, patrol: 95 });
-    if (this.bossEncounterState === 'locked') {
-      this.bossMinions.add(enemy);
-    }
-    this.vfx.spawnBurst(enemy.x, enemy.y, COLORS.crimson, 14, 34);
-    this.totalEnemies += 1;
+  private forgetEnemy(enemy: Enemy): void {
+    this.enemies = this.enemies.filter((e) => e !== enemy);
+    this.enemyById.delete(enemy.netId);
+  }
+
+  private applyPlayerChill(durationMs: number): void {
+    if (this.player.isDead || this.player.isPhasingThroughEnemies()) return;
+    this.playerChillMs = Math.max(this.playerChillMs, durationMs);
+    this.vfx.spawnFloatingText(this.player.x, this.player.y - 46, 'CHILLED!', 0x7ceeff);
   }
 
   private spawnFallingIcicle(targetX: number, topY: number, groundY: number, damage: number): void {
@@ -1592,71 +1478,66 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
-  private updateAmbushArenas(): void {
-    for (const ar of this.ambushArenas) {
-      if (ar.state === 'waiting' && this.player.x >= ar.def.triggerX) {
-        ar.state = 'active';
-        const wallH = 260;
-        const wallY = ar.def.floorY - wallH / 2;
-        ar.leftWall = this.add.rectangle(ar.def.minX, wallY, 20, wallH, 0x000000, 0);
-        ar.rightWall = this.add.rectangle(ar.def.maxX, wallY, 20, wallH, 0x000000, 0);
-        this.solidColliders.add(ar.leftWall);
-        this.solidColliders.add(ar.rightWall);
-        ar.leftVis = this.add.image(ar.def.minX, wallY, 'env_rune_gate').setDisplaySize(54, wallH).setTint(0xff5a75).setAlpha(0.88).setDepth(35);
-        ar.rightVis = this.add.image(ar.def.maxX, wallY, 'env_rune_gate').setDisplaySize(54, wallH).setTint(0xff5a75).setAlpha(0.88).setDepth(35);
+  /** @param announce false when catching up on something that happened before this client arrived */
+  private setAmbushState(id: string, state: AmbushState, announce: boolean): void {
+    const ar = this.ambushArenas.find((a) => a.def.id === id);
+    if (!ar || ar.state === state) return;
+    ar.state = state;
+
+    if (state === 'active') {
+      const wallH = 260;
+      const wallY = ar.def.floorY - wallH / 2;
+      ar.leftWall = this.add.rectangle(ar.def.minX, wallY, 20, wallH, 0x000000, 0);
+      ar.rightWall = this.add.rectangle(ar.def.maxX, wallY, 20, wallH, 0x000000, 0);
+      this.solidColliders.add(ar.leftWall);
+      this.solidColliders.add(ar.rightWall);
+      const gate = (x: number): Phaser.GameObjects.Image =>
+        this.add.image(x, wallY, 'env_rune_gate').setDisplaySize(54, wallH).setTint(0xff5a75).setAlpha(0.88).setDepth(35);
+      ar.leftVis = gate(ar.def.minX);
+      ar.rightVis = gate(ar.def.maxX);
+      if (announce) {
         this.vfx.spawnFloatingText(this.player.x, this.player.y - 68, 'AMBUSH!', 0xff8fa3);
         audioSystem.playShadowForm();
-
-        ar.def.waves.forEach((w, i) => {
-          const netId = `${ar.def.id}:${i}`;
-          if (this.deadNetIds.has(netId)) {
-            // An ally already killed this one before we walked in.
-            this.enemiesDefeated += 1;
-            return;
-          }
-          const e = this.spawnEnemyInstance(w);
-          e.netId = netId;
-          this.vfx.spawnBurst(e.x, e.y, COLORS.crimson, 14, 34);
-          ar.enemies.push(e);
-        });
-      } else if (ar.state === 'active') {
-        ar.enemies = ar.enemies.filter((e) => e.active && !e.isDead);
-        if (ar.enemies.length === 0) {
-          ar.state = 'cleared';
-          ar.leftWall?.destroy();
-          ar.rightWall?.destroy();
-          ar.leftVis?.destroy();
-          ar.rightVis?.destroy();
-          this.vfx.spawnFloatingText(this.player.x, this.player.y - 68, 'AMBUSH CLEARED!', 0xffe47a);
-          this.spawnXpCrystalBurst(this.player.x, this.player.y - 30, 110, 6);
-          audioSystem.playChime();
-        }
       }
+      return;
+    }
+
+    ar.leftWall?.destroy();
+    ar.rightWall?.destroy();
+    ar.leftVis?.destroy();
+    ar.rightVis?.destroy();
+    if (state === 'cleared' && announce) {
+      this.vfx.spawnFloatingText(this.player.x, this.player.y - 68, 'AMBUSH CLEARED!', 0xffe47a);
+      this.spawnXpCrystalBurst(this.player.x, this.player.y - 30, 110, 6);
+      audioSystem.playChime();
     }
   }
 
-  private activateRuneSwitch(sw: RuneSwitchRuntime): void {
-    if (sw.activated) return;
+  private applyRuneSwitch(id: string, announce: boolean): void {
+    const sw = this.runeSwitches.find((r) => r.id === id);
+    if (!sw || sw.activated) return;
     sw.activated = true;
     sw.sprite.setTexture('env_rune_switch_on');
-    audioSystem.playChime();
-    this.vfx.spawnBurst(sw.sprite.x, sw.sprite.y - 24, 0x6ceeff, 16, 36);
-    this.vfx.spawnFloatingText(sw.sprite.x, sw.sprite.y - 52, 'RUNE ACTIVATED!', 0x8cf4ff);
-    if (!this.applyingRemote) multiplayerClient.sendEvent({ t: 'switch', lv: this.levelIndex, id: sw.id });
+    if (announce) {
+      audioSystem.playChime();
+      this.vfx.spawnBurst(sw.sprite.x, sw.sprite.y - 24, 0x6ceeff, 16, 36);
+      this.vfx.spawnFloatingText(sw.sprite.x, sw.sprite.y - 52, 'RUNE ACTIVATED!', 0x8cf4ff);
+    }
 
     const gate = this.runeGates.find((g) => g.id === sw.gateId);
-    if (gate && !gate.unlocked) {
-      gate.activatedCount += 1;
-      if (gate.activatedCount >= gate.requiredSwitches) {
-        gate.unlocked = true;
-        gate.sprite.destroy();
-        gate.colliderRect.destroy();
-        gate.labelText.destroy();
-        this.vfx.spawnBurst(gate.sprite.x, gate.sprite.y, 0xffe47a, 28, 60);
-        this.vfx.spawnFloatingText(this.player.x, this.player.y - 74, `${gate.label} OPENED!`, 0xffe47a);
-      } else {
-        gate.labelText.setText(`${gate.label} ${gate.activatedCount}/${gate.requiredSwitches}`);
-      }
+    if (!gate || gate.unlocked) return;
+    gate.activatedCount += 1;
+    if (gate.activatedCount < gate.requiredSwitches) {
+      gate.labelText.setText(`${gate.label} ${gate.activatedCount}/${gate.requiredSwitches}`);
+      return;
+    }
+    gate.unlocked = true;
+    gate.sprite.destroy();
+    gate.colliderRect.destroy();
+    gate.labelText.destroy();
+    if (announce) {
+      this.vfx.spawnBurst(gate.sprite.x, gate.sprite.y, 0xffe47a, 28, 60);
+      this.vfx.spawnFloatingText(this.player.x, this.player.y - 74, `${gate.label} OPENED!`, 0xffe47a);
     }
   }
 
@@ -1783,14 +1664,8 @@ export class GameScene extends Phaser.Scene {
 
   private handleEnemyDeath(dead: Enemy): void {
     this.enemiesDefeated += 1;
-    this.enemies = this.enemies.filter((e) => e !== dead);
-    this.bossMinions.delete(dead);
-    if (dead.netId) {
-      this.deadNetIds.add(dead.netId);
-      if (!this.applyingRemote) {
-        multiplayerClient.sendEvent({ t: 'enemy:dead', lv: this.levelIndex, id: dead.netId });
-      }
-    }
+    this.forgetEnemy(dead);
+    dead.die();
 
     const bossKey = dead.bossVariant ?? 'bridge_warden';
     const bossSpec = BOSS_SPECS[bossKey];
@@ -1819,13 +1694,12 @@ export class GameScene extends Phaser.Scene {
       this.levelBoss = null;
       this.bossMusicActive = false;
       this.releaseBossLockdown();
+      this.bossHazards.clear();
       audioManager.setBossMode(false);
 
       const hasNext = this.levelIndex < LEVELS.length - 1;
-      if (this.portal) {
-        this.portal.setLocked(false, hasNext ? `ACT ${this.levelIndex + 2} PORTAL` : 'CITADEL EXIT');
-        this.vfx.spawnBurst(this.portal.x, this.portal.y - 40, COLORS.gold, 22, 54);
-      }
+      this.unlockPortal();
+      if (this.portal) this.vfx.spawnBurst(this.portal.x, this.portal.y - 40, COLORS.gold, 22, 54);
 
       audioSystem.playChime();
       this.vfx.triggerHitstop(70);
@@ -1851,6 +1725,11 @@ export class GameScene extends Phaser.Scene {
       this.vfx.spawnBurst(this.player.x, this.player.y - 16, COLORS.gold, 26, 56);
       this.vfx.spawnFloatingText(this.player.x, this.player.y - 58, `${this.levelDef.name} CLEARED!`, 0xffe47a);
     }
+  }
+
+  private unlockPortal(): void {
+    const hasNext = this.levelIndex < LEVELS.length - 1;
+    this.portal?.setLocked(false, hasNext ? `ACT ${this.levelIndex + 2} PORTAL` : 'CITADEL EXIT');
   }
 
   private advanceToNextLevel(): void {
@@ -1934,12 +1813,9 @@ export class GameScene extends Phaser.Scene {
     cam.setScroll(this.camScrollX, this.camScrollY);
   }
 
-  /** Allies still alive in a locked boss arena: the fallen wait for a kill or a full wipe. */
+  /** In a locked boss arena the fallen wait: for the kill, or for the wipe that resets the fight. */
   private isRespawnBlocked(): boolean {
-    return (
-      this.bossEncounterState === 'locked' &&
-      multiplayerClient.getRemotePlayers().some((p) => !p.dead)
-    );
+    return this.bossEncounterState === 'locked';
   }
 
   private handleRespawn(at: { x: number; y: number } = this.checkpoint): void {
@@ -1953,30 +1829,18 @@ export class GameScene extends Phaser.Scene {
     this.xpPopupTimerMs = 0;
     this.xpSfxCooldownMs = 0;
     this.player.respawnAt(at.x, at.y);
-    if (this.bossEncounterState === 'locked' || this.bossEncounterState === 'clearing') {
-      // Only reachable in co-op once the whole party is down, so this is a wipe for everyone.
-      if (this.bossEncounterState === 'locked' && !this.applyingRemote) {
-        multiplayerClient.sendEvent({ t: 'boss:reset', lv: this.levelIndex });
-      }
-      this.resetBossEncounterState();
-    } else if (
-      this.bossMusicActive &&
-      (!this.levelBoss || Math.abs(this.checkpoint.x - this.levelBoss.x) > 960)
-    ) {
+    if (this.bossMusicActive && !this.bossArenaBounds && (!this.levelBoss || Math.abs(at.x - this.levelBoss.x) > 960)) {
       this.bossMusicActive = false;
       audioManager.setBossMode(false);
     }
   }
 
+  /** The party wiped (or left): the simulation has already reset the boss, tidy up the arena here. */
   private resetBossEncounterState(): void {
-    this.ignoreBossSyncUntilMs = this.time.now + 2 * WORLD_SYNC_INTERVAL_MS + 500;
     this.releaseBossLockdown();
+    this.bossHazards.clear();
     this.bossEncounterState = 'idle';
     this.bossIntroShown = false;
-    if (this.levelBoss && !this.levelBoss.isDead && this.bossArenaBounds) {
-      this.levelBoss.resetBossEncounter();
-      this.levelBoss.setBossDormant(true);
-    }
     this.bossMusicActive = false;
     audioManager.setBossMode(false);
   }
@@ -2009,7 +1873,8 @@ export class GameScene extends Phaser.Scene {
     }
     const activeAmbush = this.ambushArenas.find((a) => a.state === 'active');
     if (activeAmbush) {
-      return `AMBUSH: ${activeAmbush.enemies.length} FOES LEFT`;
+      const left = this.enemies.filter((e) => e.netId.startsWith(`${activeAmbush.def.id}:`)).length;
+      return `AMBUSH: ${left} FOES LEFT`;
     }
     const sealedGate = this.runeGates.find((g) => !g.unlocked);
     if (sealedGate) {
@@ -2032,6 +1897,17 @@ export class GameScene extends Phaser.Scene {
         heroId: this.heroId,
         levelIndex: roomLevel,
         carryover: this.player.getCarryoverState()
+      });
+      return;
+    }
+
+    // Going online or offline moves the enemy simulation: rebuild the Act against the new one.
+    if (multiplayerClient.isOnline() !== this.sim.remote) {
+      this.scene.restart({
+        heroId: this.heroId,
+        levelIndex: this.levelIndex,
+        carryover: this.player.getCarryoverState(),
+        spawnAt: this.checkpoint
       });
       return;
     }
@@ -2140,6 +2016,7 @@ export class GameScene extends Phaser.Scene {
 
     if (this.player.isDead) {
       if (!this.isRespawnBlocked() && Phaser.Input.Keyboard.JustDown(this.keySpace)) this.handleRespawn();
+      this.stepWorld(dtMs, time);
       this.syncCoop(time);
       this.emitHudSnapshot(null);
       return;
@@ -2261,7 +2138,6 @@ export class GameScene extends Phaser.Scene {
     this.updateLavaPools(dtMs);
     this.updateExplosiveRings(dtMs);
     this.updateCrystalCaches();
-    this.updateAmbushArenas();
     this.syncCoop(time);
 
     if (this.player.y > this.levelDef.pitDeathY) {
@@ -2276,19 +2152,15 @@ export class GameScene extends Phaser.Scene {
       }
     }
 
-    for (const enemy of this.enemies) {
-      if (!enemy.active || enemy.isDead) continue;
-      if (this.bossEncounterState === 'locked' && !enemy.isBoss && !this.bossMinions.has(enemy)) {
-        const eb = enemy.body as Phaser.Physics.Arcade.Body | null;
-        if (eb) eb.setVelocityX(0);
-        continue;
-      }
-      enemy.updateEnemy(dtMs, this.player);
+    this.stepWorld(dtMs, time);
 
+    // Touching an enemy hurts. Judged here, against what this player sees.
+    const frozenOutside = this.bossEncounterState === 'locked';
+    for (const enemy of this.enemies) {
+      if (!enemy.active || enemy.isDead || enemy.isStunned() || enemy.isBossDormant()) continue;
+      if (frozenOutside && !enemy.isBoss && !enemy.isMinion) continue;
       if (
         !this.player.isDead &&
-        !enemy.isStunned() &&
-        !enemy.isBossDormant() &&
         !this.player.isPhasingThroughEnemies() &&
         Phaser.Math.Distance.Between(this.player.x, this.player.y, enemy.x, enemy.y) <
           (enemy.isBoss ? 82 : enemy.enemyType === 'sentinel' ? 36 : 26)
@@ -2325,7 +2197,7 @@ export class GameScene extends Phaser.Scene {
         if (!sw.activated && Phaser.Math.Distance.Between(this.player.x, this.player.y, sw.sprite.x, sw.sprite.y - 22) <= 58) {
           activeHint = '[F] ACTIVATE RUNE SWITCH';
           if (Phaser.Input.Keyboard.JustDown(this.keyF)) {
-            this.activateRuneSwitch(sw);
+            this.sim.send({ t: 'switch', id: sw.id });
           }
           break;
         }
@@ -2360,57 +2232,24 @@ export class GameScene extends Phaser.Scene {
       }
     }
 
-    // Boss Arena Entrance, Enemy-Clearing Gate, Lockdown & Boss Music Crossfade
-    if (this.levelBoss && this.levelBoss.active && !this.levelBoss.isDead) {
-      const arena = this.bossArenaBounds;
-      if (arena) {
-        if (this.bossEncounterState === 'idle' && this.player.x >= arena.triggerX) {
-          if (this.hasNearbyNonBossEnemies(arena)) {
-            this.bossEncounterState = 'clearing';
-            this.vfx.spawnFloatingText(this.player.x, this.player.y - 72, 'CLEAR REMAINING FOES!', 0xffe066);
-          } else {
-            this.startBossLockdown(arena);
-          }
-        } else if (this.bossEncounterState === 'clearing' && !this.hasNearbyNonBossEnemies(arena)) {
-          this.startBossLockdown(arena);
-        }
-      } else {
-        const bossDist = Math.abs(this.player.x - this.levelBoss.x);
-        if (!this.bossMusicActive && bossDist <= 820) {
-          this.bossMusicActive = true;
-          audioManager.setBossMode(true);
-        } else if (this.bossMusicActive && bossDist > 1060) {
-          this.bossMusicActive = false;
-          audioManager.setBossMode(false);
-        }
-
-        if (!this.bossIntroShown && bossDist <= 820) {
-          this.bossIntroShown = true;
-          const bHud = this.levelBoss.getBossHudInfo();
-          if (bHud) {
-            audioSystem.playShadowForm();
-            this.vfx.spawnFloatingText(this.player.x, this.player.y - 90, `BOSS: ${bHud.name}`, bHud.accentColor);
-          }
-        }
+    // Acts without a sealed arena: fade the boss theme in and out by distance.
+    if (this.levelBoss && this.levelBoss.active && !this.levelBoss.isDead && !this.bossArenaBounds) {
+      const bossDist = Math.abs(this.player.x - this.levelBoss.x);
+      if (!this.bossMusicActive && bossDist <= 820) {
+        this.bossMusicActive = true;
+        audioManager.setBossMode(true);
+      } else if (this.bossMusicActive && bossDist > 1060) {
+        this.bossMusicActive = false;
+        audioManager.setBossMode(false);
       }
     }
 
     this.emitHudSnapshot(activeHint);
   }
 
-  private hasNearbyNonBossEnemies(arena: { minX: number; maxX: number }): boolean {
-    return this.enemies.some(
-      (e) =>
-        e.active &&
-        !e.isDead &&
-        !e.isBoss &&
-        !this.bossMinions.has(e) &&
-        e.x >= arena.minX - 240 &&
-        e.x <= arena.maxX
-    );
-  }
-
-  private startBossLockdown(arena: { minX: number; maxX: number; floorY: number }): void {
+  /** Seals the arena on this client and pulls the local hero inside if they were left out. */
+  private startBossLockdown(arena: { minX: number; maxX: number; floorY: number }, announce: boolean): void {
+    if (this.bossEncounterState === 'locked') return;
     this.bossEncounterState = 'locked';
     const wallH = 540;
     const wallCy = arena.floorY - wallH * 0.5;
@@ -2439,31 +2278,27 @@ export class GameScene extends Phaser.Scene {
     buildGateColumn(arena.minX, this.bossLeftVis);
     buildGateColumn(arena.maxX, this.bossRightVis);
 
-    if (this.player.x < arena.minX + 36) {
-      this.player.setX(arena.minX + 36);
+    if (!this.player.isDead && (this.player.x < arena.minX + 36 || this.player.x > arena.maxX - 36)) {
+      const wasFar = this.player.x < arena.minX - 60;
+      this.activeRidingPlatform = null;
+      this.ridingMovingPlatform = false;
+      this.player.setPosition(arena.minX + 70, arena.floorY - 60);
+      (this.player.body as Phaser.Physics.Arcade.Body).setVelocity(0, 0);
+      this.player.snapAboveSolidFloor();
+      if (wasFar) this.vfx.spawnFloatingText(this.player.x, this.player.y - 60, 'SUMMONED TO THE BOSS!', 0xffe066);
     }
 
-    if (this.levelBoss && !this.levelBoss.isDead) {
-      this.levelBoss.setBossDormant(false);
-      this.levelBoss.setArenaBounds(arena.minX + 24, arena.maxX - 24);
-      this.levelBoss.resetBossEncounter();
-      this.vfx.spawnBurst(this.levelBoss.x, this.levelBoss.y - 30, this.levelBoss.stats.accentColor, 26, 62);
-      const bHud = this.levelBoss.getBossHudInfo();
-      if (bHud && !this.bossIntroShown) {
-        this.bossIntroShown = true;
-        audioSystem.playShadowForm();
-        this.vfx.spawnFloatingText(
-          (arena.minX + arena.maxX) * 0.5,
-          arena.floorY - 190,
-          `BOSS: ${bHud.name}`,
-          bHud.accentColor
-        );
-      }
+    const boss = this.levelBoss;
+    if (boss && announce && !this.bossIntroShown) {
+      this.bossIntroShown = true;
+      const spec = BOSS_SPECS[boss.bossVariant ?? 'bridge_warden'];
+      this.vfx.spawnBurst(boss.x, boss.y - 30, spec.accentColor, 26, 62);
+      audioSystem.playShadowForm();
+      this.vfx.spawnFloatingText((arena.minX + arena.maxX) * 0.5, arena.floorY - 190, `BOSS: ${spec.name}`, spec.accentColor);
     }
 
     this.bossMusicActive = true;
     audioManager.setBossMode(true);
-    if (!this.applyingRemote) multiplayerClient.sendEvent({ t: 'boss:lock', lv: this.levelIndex });
   }
 
   private releaseBossLockdown(): void {
@@ -2520,7 +2355,8 @@ export class GameScene extends Phaser.Scene {
       bossDefeated: this.bossDefeated,
       abilities: this.player.getAbilityStates(),
       coopLabel: multiplayerClient.getHudLabel(),
-      respawnBlocked: this.player.isDead && this.isRespawnBlocked(),
+      respawnBlocked:
+        this.player.isDead && this.isRespawnBlocked() && multiplayerClient.getRemotePlayers().some((p) => !p.dead),
       enemiesDefeated: this.enemiesDefeated,
       totalEnemies: this.totalEnemies,
       interactHint,
@@ -2533,18 +2369,38 @@ export class GameScene extends Phaser.Scene {
     this.game.events.emit('hud:update', snapshot);
   }
 
+  private stepWorld(dtMs: number, nowMs: number): void {
+    const body = this.player.body as Phaser.Physics.Arcade.Body;
+    this.sim.update(dtMs, {
+      x: this.player.x,
+      y: this.player.y,
+      vx: body.velocity.x,
+      vy: body.velocity.y,
+      facingRight: this.player.facingRight,
+      dead: this.player.isDead,
+      phasing: this.player.isPhasingThroughEnemies()
+    });
+    for (const enemy of this.enemies) enemy.updateView(dtMs, nowMs, this.sim.remote);
+    this.bossHazards.update(dtMs);
+  }
+
   private syncCoop(nowMs: number): void {
     if (!multiplayerClient.isEnabled()) {
       this.remotePlayers.clear();
       return;
     }
 
+    const body = this.player.body as Phaser.Physics.Arcade.Body;
     const sent = multiplayerClient.broadcastState(
       {
         heroId: this.player.heroId,
         x: Math.round(this.player.x),
         y: Math.round(this.player.y),
+        vx: Math.round(body.velocity.x),
+        vy: Math.round(body.velocity.y),
         flip: this.player.flipX,
+        facingRight: this.player.facingRight,
+        phasing: this.player.isPhasingThroughEnemies(),
         tex: this.player.texture.key,
         frame: Number(this.player.frame.name) || 0,
         hp: Math.ceil(this.player.hp),
@@ -2557,107 +2413,144 @@ export class GameScene extends Phaser.Scene {
     if (sent) this.pendingFx = [];
 
     this.remotePlayers.update(multiplayerClient.getRemotePlayers());
-
-    // The host periodically restates the shared facts: late joiners catch up and lost events heal.
-    if (multiplayerClient.isHost() && nowMs - this.lastWorldSyncMs >= WORLD_SYNC_INTERVAL_MS) {
-      this.lastWorldSyncMs = nowMs;
-      const hp: Array<[string, number]> = [];
-      for (const e of this.enemies) {
-        if (e.netId && !e.isDead && e.hp < e.maxHp) hp.push([e.netId, Math.ceil(e.hp)]);
-      }
-      multiplayerClient.sendEvent({
-        t: 'world',
-        lv: this.levelIndex,
-        dead: Array.from(this.deadNetIds),
-        hp,
-        sw: this.runeSwitches.filter((sw) => sw.activated).map((sw) => sw.id),
-        boss: this.bossEncounterState === 'locked'
-      });
-    }
   }
 
-  private applyCoopEvent(event: CoopEvent): void {
-    if (event.lv !== this.levelIndex) return;
+  private onSimSnapshot(snaps: EnemySnap[]): void {
+    for (const snap of snaps) this.enemyById.get(snap[0])?.applySnapshot(snap);
+  }
+
+  private onSimEvent(event: SimEvent): void {
+    // Effects decided on the server must not freeze this client's frame.
+    if (this.sim.remote) this.vfx.withoutHitstop(() => this.applySimEvent(event));
+    else this.applySimEvent(event);
+  }
+
+  private applySimEvent(event: SimEvent): void {
     switch (event.t) {
-      case 'enemy:hit': {
-        const enemy = this.enemies.find((e) => e.netId === event.id);
-        if (enemy) this.vfx.withoutHitstop(() => enemy.applyRemoteDamage(event.dmg, event.crit));
+      case 'spawn': {
+        if (this.enemyById.has(event.def.id)) break;
+        const enemy = this.spawnEnemyView(event.def);
+        this.vfx.spawnBurst(enemy.x, enemy.y, COLORS.crimson, 14, 34);
+        if (event.def.minion) this.totalEnemies += 1;
         break;
       }
-      case 'enemy:dead':
-        this.killNetEnemy(event.id, false);
+      case 'edead': {
+        const enemy = this.enemyById.get(event.id);
+        if (enemy) this.handleEnemyDeath(enemy);
         break;
-      case 'switch':
-        this.activateRemoteSwitch(event.id);
+      }
+      case 'egone': {
+        const enemy = this.enemyById.get(event.id);
+        if (!enemy) break;
+        this.forgetEnemy(enemy);
+        enemy.removeSilently();
+        if (enemy.isMinion) this.totalEnemies -= 1;
         break;
-      case 'boss:lock':
-        this.joinBossLockdown();
+      }
+      case 'ehit':
+        if (event.by !== this.sim.localId) this.enemyById.get(event.id)?.showRemoteHit(event.dmg, event.crit);
         break;
-      case 'boss:reset':
-        this.fromNetwork(() => {
-          if (this.player.isDead) this.handleRespawn();
-          else if (this.bossEncounterState === 'locked') this.resetBossEncounterState();
-        });
-        break;
-      case 'world':
-        if (event.boss && this.time.now >= this.ignoreBossSyncUntilMs) this.joinBossLockdown();
-        for (const id of event.dead) this.killNetEnemy(id, true);
-        for (const id of event.sw) this.activateRemoteSwitch(id);
-        for (const [id, hostHp] of event.hp) {
-          this.enemies.find((e) => e.netId === id)?.syncHealthFromHost(hostHp);
+      case 'phit':
+        if (event.to === this.sim.localId && !this.player.isDead) {
+          const landed = this.player.takeDamage(event.dmg, event.x, event.k);
+          if (landed && event.chill) this.applyPlayerChill(event.chill);
         }
         break;
-    }
-  }
-
-  private fromNetwork(fn: () => void): void {
-    this.applyingRemote = true;
-    try {
-      this.vfx.withoutHitstop(fn);
-    } finally {
-      this.applyingRemote = false;
-    }
-  }
-
-  /**
-   * `catchUp` marks deaths learned from a host snapshot rather than witnessed live: regular enemies
-   * vanish without loot so a late joiner is not showered with XP for fights they missed.
-   */
-  private killNetEnemy(netId: string, catchUp: boolean): void {
-    this.deadNetIds.add(netId);
-    const enemy = this.enemies.find((e) => e.netId === netId);
-    if (!enemy) return;
-    this.fromNetwork(() => {
-      if (catchUp && !enemy.isBoss) {
-        enemy.removeSilently();
-        this.enemies = this.enemies.filter((e) => e !== enemy);
-        this.bossMinions.delete(enemy);
-        this.enemiesDefeated += 1;
-      } else {
-        enemy.dieFromNetwork();
+      case 'pchill':
+        if (event.to === this.sim.localId) this.applyPlayerChill(event.ms);
+        break;
+      case 'proj':
+        this.spawnEnemyProjectile(event.x, event.y, event.vx, event.vy, event.dmg);
+        break;
+      case 'shock':
+        this.spawnGroundShockwave(event.x, event.gy, event.dir, event.spd, event.dmg, event.color);
+        break;
+      case 'icicle':
+        this.spawnFallingIcicle(event.x, event.top, event.gy, event.dmg);
+        break;
+      case 'lava':
+        this.spawnLavaPool(event.x, event.gy, event.dmg, event.ms);
+        break;
+      case 'ring':
+        this.spawnExplosiveRing(event.x, event.y, event.r, event.dmg);
+        break;
+      case 'haz':
+        this.bossHazards.spawn(event.h);
+        break;
+      case 'tether':
+        this.bossHazards.setTether(event.id, event.to);
+        break;
+      case 'tribute':
+        this.bossHazards.setTribute(event.on, event.x, event.gy);
+        break;
+      case 'beam': {
+        const line = this.add.graphics().setDepth(48);
+        line.lineStyle(3, event.color, 0.9);
+        line.lineBetween(event.x1, event.y1, event.x2, event.y2);
+        this.tweens.add({ targets: line, alpha: 0, duration: 320, onComplete: () => line.destroy() });
+        break;
       }
-    });
+      case 'fx':
+        replayFx(this.vfx, [event.c]);
+        break;
+      case 'sfx':
+        if (SIM_SFX.has(event.n)) {
+          (audioSystem[event.n as keyof typeof audioSystem] as (...args: unknown[]) => unknown)(...event.a);
+        }
+        break;
+      case 'ambush':
+        this.setAmbushState(event.id, event.s, true);
+        break;
+      case 'switch':
+        this.applyRuneSwitch(event.id, true);
+        break;
+      case 'boss':
+        this.setBossEncounterState(event.s, true);
+        break;
+    }
   }
 
-  private activateRemoteSwitch(id: string): void {
-    const sw = this.runeSwitches.find((r) => r.id === id);
-    if (sw && !sw.activated) this.fromNetwork(() => this.activateRuneSwitch(sw));
-  }
-
-  /** An ally started the boss fight: seal the arena here too and pull the local hero inside. */
-  private joinBossLockdown(): void {
+  private setBossEncounterState(state: BossEncounterState, announce: boolean): void {
     const arena = this.bossArenaBounds;
-    if (!arena || !this.levelBoss || this.levelBoss.isDead) return;
-    if (this.bossEncounterState !== 'locked') {
-      this.fromNetwork(() => this.startBossLockdown(arena));
+    if (state === 'locked') {
+      if (arena && this.levelBoss) this.startBossLockdown(arena, announce);
+    } else if (state === 'clearing') {
+      this.bossEncounterState = 'clearing';
+      if (announce) this.vfx.spawnFloatingText(this.player.x, this.player.y - 72, 'CLEAR REMAINING FOES!', 0xffe066);
+    } else if (state === 'idle') {
+      if (this.bossEncounterState !== 'idle') this.resetBossEncounterState();
     }
-    if (!this.player.isDead && (this.player.x < arena.minX + 36 || this.player.x > arena.maxX - 36)) {
-      this.activeRidingPlatform = null;
-      this.ridingMovingPlatform = false;
-      this.player.setPosition(arena.minX + 70, arena.floorY - 60);
-      (this.player.body as Phaser.Physics.Arcade.Body).setVelocity(0, 0);
-      this.player.snapAboveSolidFloor();
-      this.vfx.spawnFloatingText(this.player.x, this.player.y - 60, 'SUMMONED TO THE BOSS!', 0xffe066);
+    // 'defeated' needs nothing here: the boss's own death event unlocks the portal.
+  }
+
+  /** The state of a world this client did not watch from the start (late join, reconnect, new Act). */
+  private onSimFull(state: SimFullState): void {
+    const alive = new Set(state.alive);
+    for (const enemy of this.enemies.slice()) {
+      if (alive.has(enemy.netId)) continue;
+      this.forgetEnemy(enemy);
+      enemy.removeSilently();
+      if (enemy === this.levelBoss) {
+        this.levelBoss = null;
+        this.bossDefeated = true;
+        this.bossEncounterState = 'defeated';
+        this.unlockPortal();
+      }
     }
+    for (const def of state.dyn) {
+      if (this.enemyById.has(def.id)) continue;
+      this.spawnEnemyView(def);
+      if (def.minion) this.totalEnemies += 1;
+    }
+    this.onSimSnapshot(state.snaps);
+
+    for (const id of state.switches) this.applyRuneSwitch(id, false);
+    for (const [id, ambushState] of Object.entries(state.ambush)) this.setAmbushState(id, ambushState, false);
+    if (!this.bossDefeated) this.setBossEncounterState(state.boss, false);
+
+    const spawnedSoFar =
+      this.levelDef.enemies.length +
+      this.ambushArenas.reduce((acc, ar) => acc + (ar.state === 'waiting' ? 0 : ar.def.waves.length), 0);
+    this.enemiesDefeated = Math.max(0, spawnedSoFar - this.enemies.filter((e) => !e.isMinion).length);
   }
 }

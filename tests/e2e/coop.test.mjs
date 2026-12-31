@@ -55,7 +55,9 @@ async function openPlayer(room, label) {
   await page.keyboard.press('Enter');
   await page.waitForFunction(() => {
     const { game, multiplayerClient } = window.__HOTFR__;
-    return game.scene.isActive('GameScene') && multiplayerClient.isOnline();
+    const gameScene = game.scene.getScene('GameScene');
+    // Online, rebuilt against the server's simulation, and caught up with it.
+    return game.scene.isActive('GameScene') && multiplayerClient.isOnline() && gameScene.sim?.remote && gameScene.sim.synced;
   });
   return page;
 }
@@ -79,74 +81,104 @@ const until = (page, fn, arg) =>
     { timeout: 20_000 }
   );
 
-test('two players share enemies, switches, the boss fight and Act changes', { skip, timeout: 90_000 }, async () => {
+test('the server runs the enemies for everyone: positions, health, boss fight and Act changes', { skip, timeout: 120_000 }, async () => {
   const a = await openPlayer('E2E1', 'A');
   const b = await openPlayer('E2E1', 'B');
 
   await until(a, (s, mp) => mp.getRemotePlayers().length === 1 && mp.getRemotePlayers()[0].tex !== '');
   await until(b, (s, mp) => mp.getRemotePlayers().length === 1 && mp.getRemotePlayers()[0].tex !== '');
-  assert.equal(await scene(a, (s, mp) => mp.isHost()), true);
-  assert.equal(await scene(b, (s, mp) => mp.isHost()), false);
   assert.equal(await scene(b, (s) => s.remotePlayers.entries.size), 1, 'B draws A');
   assert.match(await scene(b, (s, mp) => mp.getHudLabel()), /^ROOM E2E1 {2}2\/3$/);
 
-  // Shared enemy health: A hits, B's copy loses the same amount.
+  // The server's AI notices A, walks the enemy over and hurts A; B watches the same enemy in the same place.
   const target = await scene(a, (s) => {
-    const e = s.enemies.find((en) => !en.isBoss && en.hp > 30);
-    e.takeDamage(10, 0, 0);
-    return { id: e.netId, hp: e.hp, maxHp: e.maxHp };
+    const e = s.enemies.find((en) => en.enemyType === 'crawler');
+    s.player.setPosition(e.x - 90, e.y - 20);
+    s.player.snapAboveSolidFloor();
+    return { id: e.netId, x: e.x, maxHp: e.maxHp };
   });
-  assert.equal(target.hp, target.maxHp - 10);
-  await until(b, (s, t) => s.enemies.find((e) => e.netId === t.id)?.hp === t.hp, target);
+  await until(a, (s) => s.player.hp < s.player.maxHp);
+  const seenByA = await scene(a, (s, mp, id) => s.enemies.find((e) => e.netId === id).x, target.id);
+  assert.notEqual(Math.round(seenByA), Math.round(target.x), 'the enemy left its spawn point');
+  await until(
+    b,
+    (s, mp, t) => {
+      const mine = s.enemies.find((e) => e.netId === t.id);
+      const ally = mp.getRemotePlayers()[0];
+      return mine && ally && Math.abs(mine.x - ally.x) < 160;
+    },
+    target
+  );
 
-  // Shared deaths: B finishes it, it dies for A too and both remember it.
+  // Shared enemy health: A hits, B's copy loses the same amount.
+  const afterHit = await scene(a, (s, mp, id) => {
+    const e = s.enemies.find((en) => en.netId === id);
+    e.takeDamage(10, 0, 0);
+    return e.hp;
+  }, target.id);
+  assert.equal(afterHit, target.maxHp - 10);
+  await until(b, (s, mp, t) => s.enemies.find((e) => e.netId === t.id)?.hp === t.hp, { id: target.id, hp: afterHit });
+
+  // Shared deaths: B finishes it and it dies for A too.
   const before = await scene(a, (s) => s.enemiesDefeated);
   await scene(b, (s, mp, id) => s.enemies.find((e) => e.netId === id).takeDamage(99999, 0, 0), target.id);
-  await until(a, (s, mp, id) => !s.enemies.some((e) => e.netId === id) && s.deadNetIds.has(id), target.id);
+  await until(a, (s, mp, id) => !s.enemies.some((e) => e.netId === id), target.id);
   assert.equal(await scene(a, (s) => s.enemiesDefeated), before + 1);
 
   // Rune switches open gates for everyone.
   const switchId = await scene(b, (s) => {
     const sw = s.runeSwitches[0];
     if (!sw) return null;
-    s.activateRuneSwitch(sw);
+    s.sim.send({ t: 'switch', id: sw.id });
     return sw.id;
   });
-  if (switchId) await until(a, (s, mp, id) => s.runeSwitches.find((sw) => sw.id === id).activated, switchId);
+  if (switchId) {
+    await until(a, (s, mp, id) => s.runeSwitches.find((sw) => sw.id === id).activated, switchId);
+    await until(b, (s, mp, id) => s.runeSwitches.find((sw) => sw.id === id).activated, switchId);
+  }
 
-  // Boss lockdown started by A seals B's arena too and pulls B inside.
-  await scene(a, (s) => {
-    const arena = s.bossArenaBounds;
-    s.player.setPosition(arena.minX + 120, arena.floorY - 60);
-    s.startBossLockdown(arena);
-  });
+  // A walks into the boss arena: once the approach is clear the server seals it for both and pulls B inside.
+  const enterArena = (page) =>
+    scene(page, (s) => {
+      const arena = s.bossArenaBounds;
+      for (const e of s.enemies.filter((en) => !en.isBoss && en.x >= arena.minX - 240 && en.x <= arena.maxX)) {
+        e.takeDamage(99999, 0, 0);
+      }
+      s.player.setPosition(arena.triggerX + 60, arena.floorY - 60);
+      s.player.snapAboveSolidFloor();
+    });
+  await enterArena(a);
+  await until(a, (s) => s.bossEncounterState === 'locked' && !s.levelBoss.isBossDormant());
   await until(b, (s) => s.bossEncounterState === 'locked' && !s.levelBoss.isBossDormant());
   await until(b, (s) => s.player.x > s.bossArenaBounds.minX && s.player.x < s.bossArenaBounds.maxX);
 
   // A fallen player waits while an ally is alive, and a full wipe resets the fight for both.
-  await scene(b, (s) => s.player.takeDamage(99999, s.player.x, 'hazard'));
+  const dieNow = (page) =>
+    until(page, (s) => {
+      s.player.takeDamage(99999, s.player.x, 'hazard');
+      return s.player.isDead;
+    });
+  await dieNow(b);
   await until(a, (s, mp) => mp.getRemotePlayers()[0].dead === true);
   assert.equal(await scene(b, (s) => s.isRespawnBlocked()), true);
-  await scene(a, (s) => s.player.takeDamage(99999, s.player.x, 'hazard'));
-  await until(b, (s) => s.isRespawnBlocked() === false);
+  await dieNow(a);
+  await until(a, (s) => s.bossEncounterState === 'idle' && s.levelBoss.isBossDormant());
+  await until(b, (s) => s.bossEncounterState === 'idle' && s.isRespawnBlocked() === false);
+  await scene(a, (s) => s.handleRespawn());
   await scene(b, (s) => s.handleRespawn());
-  await until(a, (s) => !s.player.isDead && s.bossEncounterState === 'idle' && s.levelBoss.isBossDormant());
-  assert.equal(await scene(b, (s) => s.bossEncounterState), 'idle');
+  await until(a, (s) => !s.player.isDead && s.levelBoss.hp === s.levelBoss.maxHp);
 
   // Boss kill is shared and unlocks the portal everywhere.
-  await scene(a, (s) => {
-    const arena = s.bossArenaBounds;
-    s.player.setPosition(arena.minX + 120, arena.floorY - 60);
-    s.startBossLockdown(arena);
-  });
-  await until(b, (s) => s.bossEncounterState === 'locked');
+  await enterArena(a);
+  await until(b, (s) => s.bossEncounterState === 'locked' && !s.levelBoss.isBossDormant());
   await scene(b, (s) => s.levelBoss.takeDamage(9_999_999, 0, 0));
   await until(a, (s) => s.bossDefeated === true && s.bossEncounterState === 'defeated');
+  await until(b, (s) => s.bossDefeated === true && s.bossEncounterState === 'defeated');
 
-  // Taking the portal moves the whole party.
+  // Taking the portal moves the whole party, onto a fresh server world.
   await scene(b, (s) => s.advanceToNextLevel());
-  await until(a, (s) => s.levelIndex === 1);
-  await until(b, (s) => s.levelIndex === 1);
+  await until(a, (s) => s.levelIndex === 1 && s.sim.remote && s.sim.synced);
+  await until(b, (s) => s.levelIndex === 1 && s.sim.remote && s.sim.synced);
 
   // A late joiner lands on the party's Act and catches up on what is already dead.
   const killed = await scene(a, (s) => {
@@ -154,14 +186,15 @@ test('two players share enemies, switches, the boss fight and Act changes', { sk
     e.takeDamage(99999, 0, 0);
     return e.netId;
   });
+  await until(a, (s, mp, id) => !s.enemies.some((e) => e.netId === id), killed);
   const c = await openPlayer('E2E1', 'C');
-  await until(c, (s) => s.levelIndex === 1);
-  await until(c, (s, mp, id) => s.deadNetIds.has(id) && !s.enemies.some((e) => e.netId === id), killed);
+  await until(c, (s) => s.levelIndex === 1 && s.sim.remote && s.sim.synced);
+  await until(c, (s, mp, id) => !s.enemies.some((e) => e.netId === id) && s.enemiesDefeated === 1, killed);
   assert.match(await scene(c, (s, mp) => mp.getHudLabel()), /3\/3$/);
 
-  // Host leaves: the next player takes over.
+  // Someone leaving does not disturb the others.
   await a.context().close();
-  await until(b, (s, mp) => mp.isHost() && mp.getRemotePlayers().length === 1);
+  await until(b, (s, mp) => mp.getRemotePlayers().length === 1 && s.sim.remote);
 
   assert.deepEqual(pageErrors, []);
 });
@@ -193,6 +226,15 @@ test('solo play never opens a socket', { skip, timeout: 30_000 }, async () => {
   }
   await page.keyboard.up('d');
   assert.ok((await scene(page, (s) => s.player.x)) > startX + 40, 'hero moved right');
+
+  // The same simulation runs inside the tab: an enemy next to the hero attacks it.
+  assert.equal(await scene(page, (s) => s.sim.remote), false);
+  await scene(page, (s) => {
+    const e = s.enemies.find((en) => en.enemyType === 'crawler');
+    s.player.setPosition(e.x - 90, e.y - 20);
+    s.player.snapAboveSolidFloor();
+  });
+  await until(page, (s) => s.player.hp < s.player.maxHp);
   assert.deepEqual(errors, []);
   assert.deepEqual(sockets, []);
   await context.close();
@@ -269,6 +311,60 @@ test('every hero fights, levels up, dies, respawns and carries over to the next 
     });
     await until(page, (s, mp, a) => s.levelIndex === 1 && s.player.heroId === a.heroId && s.player.level >= a.level, { heroId, level });
     await page.waitForTimeout(300);
+  }
+
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test('the signature attacks of the Act IV-VI bosses reach the screen', { skip, timeout: 180_000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1024, height: 576 } });
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  await page.goto(`${baseUrl}/?debug`);
+  await page.waitForFunction(() => window.__HOTFR__?.game.scene.isActive('TitleScene'));
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => window.__HOTFR__.game.scene.isActive('CharacterSelectScene'));
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => window.__HOTFR__.game.scene.isActive('GameScene'));
+
+  // Which client-side hazard lists each boss must fill at some point during its rotation.
+  const expected = { 3: ['mortars'], 4: ['pillars', 'sweepers'], 5: ['sweepers', 'pillars'] };
+  for (const [levelIndex, lists] of Object.entries(expected)) {
+    await scene(page, (s, mp, lv) => s.scene.restart({ heroId: 'stone_guardian', levelIndex: Number(lv) }), levelIndex);
+    await until(page, (s, mp, lv) => s.levelIndex === Number(lv) && s.player?.active && s.levelBoss, levelIndex);
+    await scene(page, (s) => {
+      const arena = s.bossArenaBounds;
+      for (const e of s.enemies.filter((en) => !en.isBoss && en.x >= arena.minX - 240 && en.x <= arena.maxX)) {
+        e.takeDamage(99999, 0, 0);
+      }
+      s.player.setPosition(arena.triggerX + 200, arena.floorY - 60);
+      s.player.snapAboveSolidFloor();
+      // Keep the hero alive for the whole rotation and record what the boss throws at it.
+      s.player.takeDamage = () => false;
+      s.__seen = new Set();
+      // Keep away from the boss: up close it only ever uses its melee move.
+      s.events.on('update', () => {
+        const boss = s.levelBoss;
+        if (!boss) return;
+        const gap = Math.abs(boss.x - s.player.x);
+        if (gap > 260 && gap < 520) return;
+        const mid = (arena.minX + arena.maxX) / 2;
+        s.player.setX(boss.x + (boss.x < mid ? 400 : -400));
+      });
+      const spawn = s.bossHazards.spawn.bind(s.bossHazards);
+      s.bossHazards.spawn = (h) => {
+        spawn(h);
+        for (const list of ['pillars', 'sweepers', 'mortars', 'traps']) {
+          if (s.bossHazards[list].length > 0) s.__seen.add(list);
+        }
+      };
+    });
+    await until(page, (s) => s.bossEncounterState === 'locked' && s.levelBoss.visible);
+    await until(page, (s, mp, wanted) => wanted.every((l) => s.__seen.has(l)), lists);
+    if (process.env.E2E_SHOTS) await page.screenshot({ path: path.join(process.env.E2E_SHOTS, `boss-act${Number(levelIndex) + 1}.png`) });
+    assert.equal(await scene(page, (s) => s.levelBoss.getBossHudInfo() !== null), true);
   }
 
   assert.deepEqual(errors, []);

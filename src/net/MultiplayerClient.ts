@@ -1,4 +1,5 @@
 import { io, type Socket } from 'socket.io-client';
+import type { EnemySnap, SimCommand, SimEvent, SimFullState } from '../sim/protocol';
 import type { HeroId } from '../types/game';
 
 export type CoopStatus = 'off' | 'connecting' | 'online' | 'full' | 'error';
@@ -20,23 +21,20 @@ export interface RemotePlayerState {
   dead: boolean;
 }
 
-export type LocalPlayerBroadcast = Omit<RemotePlayerState, 'id' | 'slot'>;
+/** The local hero as sent to the server: what allies draw plus what the enemy simulation needs. */
+export type LocalPlayerBroadcast = Omit<RemotePlayerState, 'id' | 'slot'> & {
+  vx: number;
+  vy: number;
+  facingRight: boolean;
+  phasing: boolean;
+};
 
-/**
- * Every client simulates its own enemies; these events keep the shared facts (enemy health,
- * deaths, switches, boss encounter) consistent. `lv` guards against events from a previous Act.
- */
-export type CoopEvent =
-  | { t: 'enemy:hit'; lv: number; id: string; dmg: number; crit: boolean }
-  | { t: 'enemy:dead'; lv: number; id: string }
-  | { t: 'switch'; lv: number; id: string }
-  | { t: 'boss:lock'; lv: number }
-  | { t: 'boss:reset'; lv: number }
-  | { t: 'world'; lv: number; dead: string[]; hp: Array<[string, number]>; sw: string[]; boss: boolean };
-
+/** What the server-side enemy simulation sends; `lv` guards against messages from a previous Act. */
 export interface CoopHandlers {
-  onEvent: (event: CoopEvent) => void;
   onRemoteFx: (fx: FxCall[]) => void;
+  onSimEvents: (lv: number, events: SimEvent[]) => void;
+  onSimSnapshot: (lv: number, snaps: EnemySnap[]) => void;
+  onSimFull: (lv: number, state: SimFullState) => void;
 }
 
 const ROOM_CODE_PATTERN = /^[A-Z0-9]{4,8}$/;
@@ -69,40 +67,6 @@ export function writeRoomCodeToUrl(code: string | null): void {
   window.history.replaceState(null, '', url);
 }
 
-const isString = (v: unknown): v is string => typeof v === 'string' && v.length <= 64;
-const isStringList = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 512 && v.every(isString);
-
-/** Network input is untrusted: accept only events with the exact shape we know how to apply. */
-function parseCoopEvent(raw: unknown): CoopEvent | null {
-  if (raw === null || typeof raw !== 'object') return null;
-  const e = raw as Record<string, unknown>;
-  if (!Number.isInteger(e.lv)) return null;
-  const lv = e.lv as number;
-  switch (e.t) {
-    case 'enemy:hit':
-      if (!isString(e.id) || typeof e.dmg !== 'number' || !Number.isFinite(e.dmg) || e.dmg <= 0) return null;
-      return { t: 'enemy:hit', lv, id: e.id, dmg: Math.min(e.dmg, 100_000), crit: e.crit === true };
-    case 'enemy:dead':
-    case 'switch':
-      return isString(e.id) ? { t: e.t, lv, id: e.id } : null;
-    case 'boss:lock':
-    case 'boss:reset':
-      return { t: e.t, lv };
-    case 'world': {
-      if (!isStringList(e.dead) || !isStringList(e.sw) || !Array.isArray(e.hp) || e.hp.length > 512) return null;
-      const hp: Array<[string, number]> = [];
-      for (const pair of e.hp) {
-        if (Array.isArray(pair) && isString(pair[0]) && typeof pair[1] === 'number' && Number.isFinite(pair[1])) {
-          hp.push([pair[0], pair[1]]);
-        }
-      }
-      return { t: 'world', lv, dead: e.dead, hp, sw: e.sw, boss: e.boss === true };
-    }
-    default:
-      return null;
-  }
-}
-
 /**
  * Lazy-connecting Socket.IO co-op client.
  * NEVER connects unless the player explicitly toggles CO-OP ON,
@@ -114,7 +78,6 @@ class MultiplayerClient {
   private roomCode = '';
   private heroId: HeroId = 'shadow_hunter';
   private localId: string | null = null;
-  private hostId: string | null = null;
   private roomLevelIndex: number | null = null;
   private lastSendAt = 0;
   private remotes = new Map<string, RemotePlayerState>();
@@ -128,8 +91,9 @@ class MultiplayerClient {
     return this.status === 'online';
   }
 
-  public isHost(): boolean {
-    return this.status === 'online' && this.localId !== null && this.hostId === this.localId;
+  /** This client's id in the room, as used by the simulation to address hits. */
+  public getLocalId(): string | null {
+    return this.localId;
   }
 
   public getRoomCode(): string {
@@ -250,15 +214,21 @@ class MultiplayerClient {
       this.remotes.delete(data.id);
     });
 
-    socket.on('game:event', (raw: unknown) => {
-      const event = parseCoopEvent(raw);
-      if (event) this.handlers?.onEvent(event);
+    socket.on('sim:ev', (msg: { lv: number; ev: SimEvent[] }) => {
+      if (Array.isArray(msg?.ev)) this.handlers?.onSimEvents(msg.lv, msg.ev);
+    });
+
+    socket.on('sim:snap', (msg: { lv: number; e: EnemySnap[] }) => {
+      if (Array.isArray(msg?.e)) this.handlers?.onSimSnapshot(msg.lv, msg.e);
+    });
+
+    socket.on('sim:full', (msg: { lv: number; state: SimFullState }) => {
+      if (msg?.state) this.handlers?.onSimFull(msg.lv, msg.state);
     });
   }
 
   private applyRoomState(raw: unknown): void {
-    const data = raw as { hostId?: string; levelIndex?: number; players?: RemotePlayerState[] };
-    if (typeof data.hostId === 'string') this.hostId = data.hostId;
+    const data = raw as { levelIndex?: number; players?: RemotePlayerState[] };
     if (Number.isInteger(data.levelIndex)) this.roomLevelIndex = data.levelIndex as number;
     if (!Array.isArray(data.players)) return;
 
@@ -278,7 +248,6 @@ class MultiplayerClient {
   private disconnect(): void {
     this.status = 'off';
     this.localId = null;
-    this.hostId = null;
     this.roomLevelIndex = null;
     this.remotes.clear();
     if (this.socket) {
@@ -298,9 +267,15 @@ class MultiplayerClient {
     return true;
   }
 
-  public sendEvent(event: CoopEvent): void {
+  /** Asks the server for the full state of the Act this client has just built. */
+  public requestSimState(levelIndex: number): void {
     if (this.status !== 'online' || !this.socket) return;
-    this.socket.emit('game:event', event);
+    this.socket.emit('sim:hello', { lv: levelIndex });
+  }
+
+  public sendSimCommand(levelIndex: number, command: SimCommand): void {
+    if (this.status !== 'online' || !this.socket) return;
+    this.socket.emit('sim:cmd', { lv: levelIndex, c: command });
   }
 
   /** Moves the whole party to another Act. */
