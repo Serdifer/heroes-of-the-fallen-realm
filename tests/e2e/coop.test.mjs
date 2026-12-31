@@ -71,14 +71,14 @@ const scene = (page, fn, arg) =>
     [fn.toString(), arg]
   );
 
-const until = (page, fn, arg) =>
+const until = (page, fn, arg, timeout = 20_000) =>
   page.waitForFunction(
     ([source, a]) => {
       const { game, multiplayerClient } = window.__HOTFR__;
       return new Function('s', 'mp', 'a', `return (${source})(s, mp, a)`)(game.scene.getScene('GameScene'), multiplayerClient, a);
     },
     [fn.toString(), arg],
-    { timeout: 20_000 }
+    { timeout }
   );
 
 test('the server runs the enemies for everyone: positions, health, boss fight and Act changes', { skip, timeout: 120_000 }, async () => {
@@ -317,7 +317,7 @@ test('every hero fights, levels up, dies, respawns and carries over to the next 
   await context.close();
 });
 
-test('the signature attacks of the Act IV-VI bosses reach the screen', { skip, timeout: 180_000 }, async () => {
+test('the signature attacks of the Act IV-VI bosses reach the screen', { skip, timeout: 300_000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1024, height: 576 } });
   const page = await context.newPage();
   const errors = [];
@@ -362,7 +362,8 @@ test('the signature attacks of the Act IV-VI bosses reach the screen', { skip, t
       };
     });
     await until(page, (s) => s.bossEncounterState === 'locked' && s.levelBoss.visible);
-    await until(page, (s, mp, wanted) => wanted.every((l) => s.__seen.has(l)), lists);
+    // The rotation is random: allow for a few unlucky picks on a slow, software-rendered run.
+    await until(page, (s, mp, wanted) => wanted.every((l) => s.__seen.has(l)), lists, 60_000);
     if (process.env.E2E_SHOTS) await page.screenshot({ path: path.join(process.env.E2E_SHOTS, `boss-act${Number(levelIndex) + 1}.png`) });
     assert.equal(await scene(page, (s) => s.levelBoss.getBossHudInfo() !== null), true);
   }
