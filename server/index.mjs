@@ -1,15 +1,14 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { Server } from 'socket.io';
+import { RELAYED_EVENTS, RoomRegistry, MAX_PLAYERS_PER_ROOM, createRateLimiter } from './rooms.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const DIST_DIR = path.resolve(__dirname, '../dist');
-
-const PORT = Number(process.env.PORT || 3001);
-const MAX_PLAYERS_PER_ROOM = 3;
+const DIST_DIR = path.resolve(import.meta.dirname, '../dist');
+const ONE_YEAR_S = 31_536_000;
+const MAX_MESSAGES_PER_SECOND = 90;
+const MAX_EVENT_BYTES = 8 * 1024;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -29,12 +28,39 @@ const MIME_TYPES = {
   '.map': 'application/json; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8'
 };
+const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg', '.map', '.txt']);
+// Vite content-hashed bundle names, e.g. index-B5AeuEoP.js
+const HASHED_NAME = /-[A-Za-z0-9_-]{8}\.(js|css)$/;
+
+function cacheControlFor(filePath, ext, query) {
+  if (ext === '.html' || filePath.endsWith('manifest.json')) return 'no-cache';
+  // Hashed bundles and sprites requested with an explicit ?v=N never change under the same URL.
+  if (HASHED_NAME.test(filePath) || /(^|&)v=\w+/.test(query)) return `public, max-age=${ONE_YEAR_S}, immutable`;
+  return 'public, max-age=3600';
+}
+
+/** @type {Map<string, { mtimeMs: number, body: Buffer }>} */
+const gzipCache = new Map();
+
+function gzipped(filePath, mtimeMs) {
+  const hit = gzipCache.get(filePath);
+  if (hit && hit.mtimeMs === mtimeMs) return hit.body;
+  const body = zlib.gzipSync(fs.readFileSync(filePath));
+  gzipCache.set(filePath, { mtimeMs, body });
+  return body;
+}
 
 function serveStaticFile(req, res) {
-  const rawUrl = (req.url || '/').split('?')[0];
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { Allow: 'GET, HEAD' });
+    res.end();
+    return;
+  }
+
+  const [rawPath, query = ''] = (req.url || '/').split('?');
   let decodedPath = '/';
   try {
-    decodedPath = decodeURIComponent(rawUrl);
+    decodedPath = decodeURIComponent(rawPath);
   } catch {
     res.writeHead(400);
     res.end('Bad Request');
@@ -52,7 +78,8 @@ function serveStaticFile(req, res) {
   }
 
   let filePath = resolved;
-  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+  let stat = fs.statSync(filePath, { throwIfNoEntry: false });
+  if (!stat || stat.isDirectory()) {
     // Only SPA-fallback extensionless routes; missing static assets return 404
     if (path.extname(relativePath) !== '') {
       res.writeHead(404);
@@ -60,7 +87,8 @@ function serveStaticFile(req, res) {
       return;
     }
     filePath = path.join(DIST_DIR, 'index.html');
-    if (!fs.existsSync(filePath)) {
+    stat = fs.statSync(filePath, { throwIfNoEntry: false });
+    if (!stat) {
       res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Build not found. Run "npm run build" first.');
       return;
@@ -68,141 +96,141 @@ function serveStaticFile(req, res) {
   }
 
   const ext = path.extname(filePath).toLowerCase();
-  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-  res.writeHead(200, {
-    'Content-Type': contentType,
-    'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=3600'
-  });
-  fs.createReadStream(filePath).pipe(res);
-}
+  const headers = {
+    'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+    'Cache-Control': cacheControlFor(filePath, ext, query),
+    'Last-Modified': stat.mtime.toUTCString(),
+    'X-Content-Type-Options': 'nosniff'
+  };
 
-const httpServer = http.createServer((req, res) => {
-  const urlPath = (req.url || '/').split('?')[0];
-  if (urlPath === '/health') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, rooms: rooms.size }));
+  const since = Date.parse(req.headers['if-modified-since'] ?? '');
+  if (Number.isFinite(since) && Math.floor(stat.mtimeMs / 1000) * 1000 <= since) {
+    res.writeHead(304, headers);
+    res.end();
     return;
   }
-  if (urlPath.startsWith('/socket.io')) {
-    return;
-  }
-  serveStaticFile(req, res);
-});
 
-const io = new Server(httpServer, {
-  cors: {
-    origin: '*',
-    methods: ['GET', 'POST']
-  }
-});
-
-/** @type {Map<string, Map<string, { id: string, slot: number, heroId: string, levelIndex: number, x: number, y: number, facingRight: boolean, anim: string, hp: number, maxHp: number }>>} */
-const rooms = new Map();
-
-function pickSlot(room) {
-  const used = new Set(Array.from(room.values()).map((p) => p.slot));
-  for (let s = 1; s <= MAX_PLAYERS_PER_ROOM; s++) {
-    if (!used.has(s)) return s;
-  }
-  return MAX_PLAYERS_PER_ROOM;
-}
-
-function broadcastRoomState(roomCode) {
-  const room = rooms.get(roomCode);
-  if (!room) return;
-  io.to(roomCode).emit('room:state', {
-    roomCode,
-    players: Array.from(room.values())
-  });
-}
-
-io.on('connection', (socket) => {
-  /** @type {string | null} */
-  let currentRoom = null;
-
-  socket.on('room:join', (payload = {}) => {
-    const rawCode = String(payload.roomCode || '4812').replace(/\D/g, '').slice(0, 4);
-    const roomCode = rawCode.length === 4 ? rawCode : '4812';
-    const heroId = String(payload.heroId || 'shadow_hunter');
-    const levelIndex = Number.isFinite(payload.levelIndex) ? payload.levelIndex : 0;
-
-    if (currentRoom && currentRoom !== roomCode) {
-      const oldRoom = rooms.get(currentRoom);
-      if (oldRoom) {
-        oldRoom.delete(socket.id);
-        socket.to(currentRoom).emit('player:leave', { id: socket.id });
-        if (oldRoom.size === 0) rooms.delete(currentRoom);
-        else broadcastRoomState(currentRoom);
-      }
-      socket.leave(currentRoom);
-    }
-
-    let room = rooms.get(roomCode);
-    if (!room) {
-      room = new Map();
-      rooms.set(roomCode, room);
-    }
-
-    if (room.size >= MAX_PLAYERS_PER_ROOM && !room.has(socket.id)) {
-      socket.emit('room:full', { roomCode, maxPlayers: MAX_PLAYERS_PER_ROOM });
+  if (COMPRESSIBLE.has(ext)) {
+    headers.Vary = 'Accept-Encoding';
+    if (/\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))) {
+      const body = gzipped(filePath, stat.mtimeMs);
+      headers['Content-Encoding'] = 'gzip';
+      headers['Content-Length'] = body.length;
+      res.writeHead(200, headers);
+      res.end(req.method === 'HEAD' ? undefined : body);
       return;
     }
+  }
 
-    currentRoom = roomCode;
-    socket.join(roomCode);
+  headers['Content-Length'] = stat.size;
+  res.writeHead(200, headers);
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  fs.createReadStream(filePath)
+    .on('error', () => res.destroy())
+    .pipe(res);
+}
 
-    const slot = room.has(socket.id) ? room.get(socket.id).slot : pickSlot(room);
-    room.set(socket.id, {
-      id: socket.id,
-      slot,
-      heroId,
-      levelIndex,
-      x: 185,
-      y: 396,
-      facingRight: true,
-      anim: 'idle',
-      hp: 140,
-      maxHp: 140
+/**
+ * Builds the HTTP + Socket.IO server without listening, so tests can bind it to an ephemeral port.
+ * @param {{ corsOrigin?: string }} [options] corsOrigin is only needed when the client is served from another origin.
+ */
+export function createGameServer({ corsOrigin } = {}) {
+  const registry = new RoomRegistry();
+
+  const httpServer = http.createServer((req, res) => {
+    const urlPath = (req.url || '/').split('?')[0];
+    if (urlPath === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ok: true, rooms: registry.roomCount }));
+      return;
+    }
+    if (urlPath.startsWith('/socket.io')) return;
+    serveStaticFile(req, res);
+  });
+
+  const io = new Server(httpServer, {
+    maxHttpBufferSize: MAX_EVENT_BYTES,
+    ...(corsOrigin ? { cors: { origin: corsOrigin.split(','), methods: ['GET', 'POST'] } } : {})
+  });
+
+  const broadcastRoomState = (room) => io.to(room.code).emit('room:state', registry.snapshot(room));
+
+  const announceLeave = (socket, left) => {
+    if (!left) return;
+    socket.leave(left.room.code);
+    if (left.removed) return;
+    socket.to(left.room.code).emit('player:leave', { id: socket.id });
+    broadcastRoomState(left.room);
+  };
+
+  io.on('connection', (socket) => {
+    const withinBudget = createRateLimiter(MAX_MESSAGES_PER_SECOND);
+
+    socket.on('room:join', (payload) => {
+      if (!withinBudget()) return;
+      const result = registry.join(socket.id, payload);
+      if (!result.ok) {
+        socket.emit(result.reason === 'full' ? 'room:full' : 'room:error', {
+          reason: result.reason,
+          maxPlayers: MAX_PLAYERS_PER_ROOM
+        });
+        return;
+      }
+      announceLeave(socket, result.left);
+      socket.join(result.room.code);
+      socket.emit('room:joined', {
+        id: socket.id,
+        slot: result.player.slot,
+        ...registry.snapshot(result.room)
+      });
+      broadcastRoomState(result.room);
     });
 
-    socket.emit('room:joined', { id: socket.id, roomCode, slot });
-    broadcastRoomState(roomCode);
+    socket.on('player:state', (state) => {
+      if (!withinBudget()) return;
+      const updated = registry.updateState(socket.id, state);
+      if (!updated) return;
+      socket.to(updated.room.code).volatile.emit('player:state', { ...updated.player, fx: updated.fx });
+    });
+
+    socket.on('level:go', (payload) => {
+      if (!withinBudget()) return;
+      const room = registry.setLevel(socket.id, payload?.levelIndex);
+      if (room) broadcastRoomState(room);
+    });
+
+    socket.on('game:event', (event) => {
+      if (!withinBudget()) return;
+      const room = registry.roomOf(socket.id);
+      if (!room || event === null || typeof event !== 'object' || !RELAYED_EVENTS.has(event.t)) return;
+      // World snapshots are only authoritative when they come from the host.
+      if (event.t === 'world' && room.hostId !== socket.id) return;
+      socket.to(room.code).emit('game:event', { ...event, from: socket.id });
+    });
+
+    socket.on('disconnect', () => announceLeave(socket, registry.leave(socket.id)));
   });
 
-  socket.on('player:state', (state = {}) => {
-    if (!currentRoom) return;
-    const room = rooms.get(currentRoom);
-    if (!room) return;
-    const entry = room.get(socket.id);
-    if (!entry) return;
+  return { httpServer, io, registry };
+}
 
-    if (typeof state.heroId === 'string') entry.heroId = state.heroId;
-    if (Number.isFinite(state.levelIndex)) entry.levelIndex = state.levelIndex;
-    if (Number.isFinite(state.x)) entry.x = state.x;
-    if (Number.isFinite(state.y)) entry.y = state.y;
-    if (typeof state.facingRight === 'boolean') entry.facingRight = state.facingRight;
-    if (typeof state.anim === 'string') entry.anim = state.anim;
-    if (Number.isFinite(state.hp)) entry.hp = state.hp;
-    if (Number.isFinite(state.maxHp)) entry.maxHp = state.maxHp;
+if (import.meta.main ?? process.argv[1] === import.meta.filename) {
+  const port = Number(process.env.PORT || 3001);
+  const host = process.env.HOST || '0.0.0.0';
+  const { httpServer, io } = createGameServer({ corsOrigin: process.env.CORS_ORIGIN });
 
-    socket.to(currentRoom).emit('player:state', entry);
+  httpServer.listen(port, host, () => {
+    console.log(`[HOTFR Co-op Server] Listening on http://${host}:${port}`);
   });
 
-  socket.on('disconnect', () => {
-    if (!currentRoom) return;
-    const room = rooms.get(currentRoom);
-    if (!room) return;
-    room.delete(socket.id);
-    socket.to(currentRoom).emit('player:leave', { id: socket.id });
-    if (room.size === 0) {
-      rooms.delete(currentRoom);
-    } else {
-      broadcastRoomState(currentRoom);
-    }
-    currentRoom = null;
-  });
-});
-
-httpServer.listen(PORT, '0.0.0.0', () => {
-  console.log(`[HOTFR Co-op Server] Listening on http://0.0.0.0:${PORT}`);
-});
+  const shutdown = (signal) => {
+    console.log(`[HOTFR Co-op Server] ${signal} received, shutting down`);
+    io.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
