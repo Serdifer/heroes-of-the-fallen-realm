@@ -11,8 +11,9 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "validate:levels": "node scripts/validate-levels.mjs",
+    "test:sim": "node --test \"tests/sim/*.test.mjs\"",
     "test:server": "node --test \"tests/server/*.test.mjs\"",
-    "test": "npm run typecheck && npm run validate:levels && npm run test:server",
+    "test": "npm run typecheck && npm run validate:levels && npm run test:sim && npm run test:server",
     "test:e2e": "npm run build && node --test \"tests/e2e/*.test.mjs\""
   },
   "dependencies": {
@@ -28,6 +29,6 @@
     "vite": "^6.0.11"
   },
   "engines": {
-    "node": ">=20.11"
+    "node": ">=22.18"
   }
 }
