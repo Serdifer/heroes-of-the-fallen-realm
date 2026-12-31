@@ -90,9 +90,10 @@
         bottom: max(12px, env(safe-area-inset-bottom, 0px));
         display: grid;
         grid-template-columns: repeat(4, var(--tc));
+        /* Abilities in one row on top; attack and jump under the thumb; interact out of the way. */
         grid-template-areas:
-          '. use q w'
-          'e r dash atk'
+          'q w e r'
+          'use . dash atk'
           '. . jump atk';
         gap: var(--tc-gap);
         align-items: center;
@@ -125,7 +126,12 @@
       .tc-w { grid-area: w; }
       .tc-e { grid-area: e; }
       .tc-r { grid-area: r; }
-      .tc-use { grid-area: use; }
+      .tc-use {
+        grid-area: use;
+        inline-size: max(44px, calc(var(--tc) * 0.8));
+        block-size: max(44px, calc(var(--tc) * 0.8));
+        opacity: 0.65;
+      }
       .tc-fullscreen {
         position: absolute;
         top: max(8px, env(safe-area-inset-top, 0px));
