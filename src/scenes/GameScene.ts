@@ -17,6 +17,8 @@ import { CheckpointShrine, RealmPortal } from '../entities/Interactable';
 import { ShadowHunter } from '../entities/ShadowHunter';
 import { StoneGuardian } from '../entities/StoneGuardian';
 import { TacticalRanger } from '../entities/TacticalRanger';
+import { touchControls } from '../input/TouchControls';
+import { virtualInput, type VButton } from '../input/VirtualInput';
 import { replayFx, tapVfx } from '../net/fxRelay';
 import { multiplayerClient, type FxCall } from '../net/MultiplayerClient';
 import { createSimLink, type SimLink } from '../net/SimLink';
@@ -389,7 +391,10 @@ export class GameScene extends Phaser.Scene {
     this.game.events.on('game:chooseTalent', this.handleChooseTalent, this);
     this.game.events.on('game:openHeroSelect', this.handleOpenHeroSelect, this);
 
+    touchControls.setVisible(true);
+
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
+      touchControls.setVisible(false);
       this.sim.dispose();
       this.bossMusicActive = false;
       audioManager.dispose(350);
@@ -1777,6 +1782,7 @@ export class GameScene extends Phaser.Scene {
 
     this.input.on('pointerdown', (pointer: Phaser.Input.Pointer) => {
       audioManager.unlock(this.sound);
+      if (!pointer.wasTouch) virtualInput.noteMouse();
       if (pointer.leftButtonDown()) {
         this.pointerJustClicked = true;
         this.pointerAttackQueued = true;
@@ -1788,11 +1794,19 @@ export class GameScene extends Phaser.Scene {
       audioManager.unlock(this.sound);
     });
     this.input.on('pointermove', (pointer: Phaser.Input.Pointer) => {
+      if (!pointer.wasTouch) virtualInput.noteMouse();
       if (pointer.leftButtonDown()) this.pointerAimWorldX = pointer.worldX;
     });
     this.input.on('pointerup', () => {
       this.pointerAttackHeld = false;
     });
+  }
+
+  /** A keyboard key or its touch / gamepad equivalent was pressed this frame. */
+  private pressed(key: Phaser.Input.Keyboard.Key, button: VButton): boolean {
+    // Both are read so neither is left pending for a later frame.
+    const viaKey = Phaser.Input.Keyboard.JustDown(key);
+    return virtualInput.justDown(button) || viaKey;
   }
 
   private setupCamera(): void {
@@ -1917,7 +1931,7 @@ export class GameScene extends Phaser.Scene {
       this.emitHudSnapshot(null);
     }
 
-    if (Phaser.Input.Keyboard.JustDown(this.keyH)) {
+    if (this.pressed(this.keyH, 'menu')) {
       this.handleOpenHeroSelect();
       return;
     }
@@ -1938,11 +1952,11 @@ export class GameScene extends Phaser.Scene {
 
     const pendingTier = this.player.getPendingTalentTier();
     if (pendingTier) {
-      if (Phaser.Input.Keyboard.JustDown(this.key1) && pendingTier.options[0]) {
+      if (this.pressed(this.key1, 'talent1') && pendingTier.options[0]) {
         this.player.chooseTalent(pendingTier.options[0].id);
-      } else if (Phaser.Input.Keyboard.JustDown(this.key2) && pendingTier.options[1]) {
+      } else if (this.pressed(this.key2, 'talent2') && pendingTier.options[1]) {
         this.player.chooseTalent(pendingTier.options[1].id);
-      } else if (Phaser.Input.Keyboard.JustDown(this.key3) && pendingTier.options[2]) {
+      } else if (this.pressed(this.key3, 'talent3') && pendingTier.options[2]) {
         this.player.chooseTalent(pendingTier.options[2].id);
       }
     }
@@ -2015,14 +2029,14 @@ export class GameScene extends Phaser.Scene {
     }
 
     if (this.player.isDead) {
-      if (!this.isRespawnBlocked() && Phaser.Input.Keyboard.JustDown(this.keySpace)) this.handleRespawn();
+      if (this.pressed(this.keySpace, 'jump') && !this.isRespawnBlocked()) this.handleRespawn();
       this.stepWorld(dtMs, time);
       this.syncCoop(time);
       this.emitHudSnapshot(null);
       return;
     }
 
-    if (this.isVictory && Phaser.Input.Keyboard.JustDown(this.keySpace)) {
+    if (this.isVictory && this.pressed(this.keySpace, 'jump')) {
       if (this.levelIndex < LEVELS.length - 1) {
         this.advanceToNextLevel();
       } else {
@@ -2031,30 +2045,36 @@ export class GameScene extends Phaser.Scene {
       return;
     }
 
-    const activePointer = this.input.activePointer;
-    const cursorWorldX = activePointer
-      ? activePointer.worldX
-      : this.player.x + (this.player.facingRight ? 120 : -120);
-    const cursorWorldY = activePointer ? activePointer.worldY : this.player.y;
+    // Mouse players aim with the cursor. Touch and gamepad aim where the hero faces, or with the right stick.
+    const stick = virtualInput.aim;
+    // A click or a tap on the playfield aims at that point.
+    const pointerAiming = this.pointerAttackQueued || this.pointerAttackHeld;
+    const mouseAim = virtualInput.device === 'mouse' || pointerAiming;
+    const facing = this.player.facingRight ? 1 : -1;
+    const cursorWorldX = mouseAim
+      ? this.input.activePointer.worldX
+      : this.player.x + (stick ? stick.x * 220 : facing * 160);
+    const cursorWorldY = mouseAim ? this.input.activePointer.worldY : this.player.y + (stick ? stick.y * 220 : 0);
 
+    const jumpJustReleased = Phaser.Input.Keyboard.JustUp(this.keySpace);
     const input: PlayerInputState = {
-      left: this.keyA.isDown || this.keyLeft.isDown,
-      right: this.keyD.isDown || this.keyRight.isDown,
-      down: this.keyS.isDown || this.keyDown.isDown,
-      jumpPressed: this.keySpace.isDown,
-      jumpJustPressed: Phaser.Input.Keyboard.JustDown(this.keySpace),
-      jumpJustReleased: Phaser.Input.Keyboard.JustUp(this.keySpace),
-      attackJustPressed: this.pointerAttackQueued || Phaser.Input.Keyboard.JustDown(this.keyJ),
-      attackHeld: this.pointerAttackHeld || this.keyJ.isDown,
-      aimWorldX: this.pointerAttackQueued || this.pointerAttackHeld ? this.pointerAimWorldX : null,
+      left: this.keyA.isDown || this.keyLeft.isDown || virtualInput.isDown('left'),
+      right: this.keyD.isDown || this.keyRight.isDown || virtualInput.isDown('right'),
+      down: this.keyS.isDown || this.keyDown.isDown || virtualInput.isDown('down'),
+      jumpPressed: this.keySpace.isDown || virtualInput.isDown('jump'),
+      jumpJustPressed: this.pressed(this.keySpace, 'jump'),
+      jumpJustReleased: virtualInput.justUp('jump') || jumpJustReleased,
+      attackJustPressed: this.pressed(this.keyJ, 'attack') || this.pointerAttackQueued,
+      attackHeld: this.pointerAttackHeld || this.keyJ.isDown || virtualInput.isDown('attack'),
+      aimWorldX: pointerAiming ? this.pointerAimWorldX : stick ? cursorWorldX : null,
       cursorWorldX,
       cursorWorldY,
       pointerJustClicked: this.pointerJustClicked,
-      qJustPressed: Phaser.Input.Keyboard.JustDown(this.keyQ),
-      wJustPressed: Phaser.Input.Keyboard.JustDown(this.keyW),
-      eJustPressed: Phaser.Input.Keyboard.JustDown(this.keyE),
-      rJustPressed: Phaser.Input.Keyboard.JustDown(this.keyR),
-      shiftJustPressed: Phaser.Input.Keyboard.JustDown(this.keyShift)
+      qJustPressed: this.pressed(this.keyQ, 'q'),
+      wJustPressed: this.pressed(this.keyW, 'w'),
+      eJustPressed: this.pressed(this.keyE, 'e'),
+      rJustPressed: this.pressed(this.keyR, 'r'),
+      shiftJustPressed: this.pressed(this.keyShift, 'shift')
     };
     this.pointerAttackQueued = false;
     this.pointerJustClicked = false;
@@ -2189,6 +2209,7 @@ export class GameScene extends Phaser.Scene {
       }
     }
 
+    const interactPressed = this.pressed(this.keyF, 'interact');
     let activeHint: string | null = null;
     if (this.player.getHuntTargetingMs() > 0) {
       activeHint = 'NOWHERE TO HIDE: CLICK AN ENEMY OR WAIT FOR CLOSEST';
@@ -2196,7 +2217,7 @@ export class GameScene extends Phaser.Scene {
       for (const sw of this.runeSwitches) {
         if (!sw.activated && Phaser.Math.Distance.Between(this.player.x, this.player.y, sw.sprite.x, sw.sprite.y - 22) <= 58) {
           activeHint = '[F] ACTIVATE RUNE SWITCH';
-          if (Phaser.Input.Keyboard.JustDown(this.keyF)) {
+          if (interactPressed) {
             this.sim.send({ t: 'switch', id: sw.id });
           }
           break;
@@ -2207,7 +2228,7 @@ export class GameScene extends Phaser.Scene {
         for (const shrine of this.shrines) {
           if (shrine.isInRange(this.player)) {
             activeHint = '[F] ACTIVATE CHECKPOINT SHRINE';
-            if (Phaser.Input.Keyboard.JustDown(this.keyF)) {
+            if (interactPressed) {
               shrine.interact(this.player, (cx, cy) => {
                 this.checkpoint = { x: cx, y: cy };
               });
@@ -2224,7 +2245,7 @@ export class GameScene extends Phaser.Scene {
           const hasNext = this.levelIndex < LEVELS.length - 1;
           const nextName = hasNext ? LEVELS[this.levelIndex + 1].name : '';
           activeHint = hasNext ? `[F] ENTER ACT ${this.levelIndex + 2}: ${nextName}` : '[F] COMPLETE THE CITADEL';
-          if (Phaser.Input.Keyboard.JustDown(this.keyF)) {
+          if (interactPressed) {
             this.advanceToNextLevel();
             return;
           }

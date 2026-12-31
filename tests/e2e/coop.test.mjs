@@ -370,3 +370,131 @@ test('the signature attacks of the Act IV-VI bosses reach the screen', { skip, t
   assert.deepEqual(errors, []);
   await context.close();
 });
+
+test('a phone gets on-screen controls that drive the hero with several fingers at once', { skip, timeout: 120_000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 844, height: 390 }, hasTouch: true, isMobile: true });
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  await page.goto(`${baseUrl}/?debug`);
+  await page.waitForFunction(() => window.__HOTFR__?.game.scene.isActive('TitleScene'));
+  assert.equal(await page.locator('#touch-controls').isHidden(), true, 'menus are tapped directly');
+
+  // Menus work by tapping the canvas: PLAY GAME, then ENTER REALM.
+  const tapCanvas = async (gx, gy) => {
+    const box = await page.locator('canvas').boundingBox();
+    await page.touchscreen.tap(box.x + (gx / 1024) * box.width, box.y + (gy / 576) * box.height);
+  };
+  await tapCanvas(512, 236);
+  await page.waitForFunction(() => window.__HOTFR__.game.scene.isActive('CharacterSelectScene'));
+  await page.waitForTimeout(300);
+  await tapCanvas(464, 514);
+  await page.waitForFunction(() => window.__HOTFR__.game.scene.isActive('GameScene'));
+  await until(page, (s) => s.player?.active && s.enemies.length > 0);
+  assert.equal(await page.locator('#touch-controls').isVisible(), true);
+
+  // Every control is inside the screen and finger-sized.
+  const boxes = await page.locator('#touch-controls .tc-btn, #touch-controls .tc-stick').evaluateAll((els) =>
+    els.map((el) => {
+      const r = el.getBoundingClientRect();
+      return { cls: el.className, l: r.left, t: r.top, r: r.right, b: r.bottom, w: r.width, h: r.height };
+    })
+  );
+  assert.equal(boxes.length, 10);
+  for (const b of boxes) {
+    assert.ok(b.w >= 44 && b.h >= 44, `${b.cls} is at least 44px`);
+    assert.ok(b.l >= 0 && b.t >= 0 && b.r <= 844 && b.b <= 390, `${b.cls} is on screen`);
+  }
+
+  // Thumb on the pad runs right; a second finger attacks and jumps meanwhile.
+  const cdp = await context.newCDPSession(page);
+  const centre = async (selector) => {
+    const r = await page.locator(selector).boundingBox();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width };
+  };
+  const stick = await centre('.tc-stick');
+  const jump = await centre('.tc-jump');
+  const attack = await centre('.tc-attack');
+  const thumb = { x: stick.x + stick.w * 0.4, y: stick.y, id: 1 };
+  const startX = await scene(page, (s) => s.player.x);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [thumb] });
+  await until(page, (s, mp, x) => s.player.x > x + 30, startX);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [thumb, { x: attack.x, y: attack.y, id: 2 }] });
+  await until(page, (s) => s.player.basicCooldownMs > 0);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [thumb] });
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [thumb, { x: jump.x, y: jump.y, id: 3 }] });
+  await until(page, (s) => s.player.body.velocity.y < -100);
+  const midX = await scene(page, (s) => s.player.x);
+  assert.ok(midX > startX + 30, 'still running while the other finger worked');
+  if (process.env.E2E_SHOTS) await page.screenshot({ path: path.join(process.env.E2E_SHOTS, 'touch.png') });
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await until(page, (s) => Math.abs(s.player.body.velocity.x) < 5);
+  assert.equal(await page.evaluate(() => window.__HOTFR__.virtualInput.isDown('right')), false);
+
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test('a gamepad drives the menus and the hero', { skip, timeout: 120_000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1024, height: 576 } });
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  // Headless browsers have no controller: serve a standard-mapping pad the test can press.
+  await page.addInitScript(() => {
+    const pad = { connected: true, mapping: 'standard', axes: [0, 0, 0, 0], buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })) };
+    window.__pad = pad;
+    navigator.getGamepads = () => [pad];
+  });
+  const hold = (index, down) => page.evaluate(([i, d]) => (window.__pad.buttons[i] = { pressed: d, value: d ? 1 : 0 }), [index, down]);
+  const press = async (index) => {
+    // Software-rendered frames are slow: hold long enough for a frame to see it.
+    await hold(index, true);
+    await page.waitForTimeout(300);
+    await hold(index, false);
+    await page.waitForTimeout(300);
+  };
+  const [A, X, SELECT, DPAD_RIGHT] = [0, 2, 8, 15];
+
+  await page.goto(`${baseUrl}/?debug`);
+  await page.waitForFunction(() => window.__HOTFR__?.game.scene.isActive('TitleScene'));
+  await press(A);
+  await page.waitForFunction(() => window.__HOTFR__.game.scene.isActive('CharacterSelectScene'));
+  await press(DPAD_RIGHT);
+  await press(A);
+  await page.waitForFunction(() => window.__HOTFR__.game.scene.isActive('GameScene'));
+  await until(page, (s) => s.player?.active && s.enemies.length > 0);
+  assert.equal(await scene(page, (s) => s.player.heroId), 'frost_sorceress', 'the d-pad picked the second hero');
+
+  // Left stick runs, A jumps, X attacks facing the way the hero looks.
+  const startX = await scene(page, (s) => s.player.x);
+  await page.evaluate(() => (window.__pad.axes[0] = 1));
+  await until(page, (s, mp, x) => s.player.x > x + 30, startX);
+  await hold(A, true);
+  await until(page, (s) => s.player.body.velocity.y < -100);
+  await hold(A, false);
+  await page.evaluate(() => (window.__pad.axes[0] = 0));
+  await until(page, (s) => s.player.body.blocked.down);
+  await hold(X, true);
+  await until(page, (s) => s.player.basicCooldownMs > 0);
+  await hold(X, false);
+
+  // SELECT + X picks the first talent, A respawns.
+  await scene(page, (s) => s.player.gainXp(100000));
+  const tier = await scene(page, (s) => s.player.getPendingTalentTier()?.options[0].id ?? null);
+  assert.ok(tier, 'a talent is pending');
+  await hold(SELECT, true);
+  await press(X);
+  await hold(SELECT, false);
+  await until(page, (s, mp, id) => s.player.getPendingTalentTier()?.options[0].id !== id, tier);
+  await until(page, (s) => {
+    s.player.takeDamage(99999, s.player.x, 'hazard');
+    return s.player.isDead;
+  });
+  await page.waitForTimeout(300);
+  await press(A);
+  await until(page, (s) => !s.player.isDead && s.player.hp > 0);
+
+  assert.deepEqual(errors, []);
+  await context.close();
+});

@@ -8,6 +8,7 @@ import {
   readRoomCodeFromUrl,
   writeRoomCodeToUrl
 } from '../net/MultiplayerClient';
+import { virtualInput } from '../input/VirtualInput';
 import { audioSystem } from '../systems/AudioSystem';
 import { musicSystem } from '../systems/MusicSystem';
 import type { HeroId } from '../types/game';
@@ -252,12 +253,15 @@ export class CharacterSelectScene extends Phaser.Scene {
       this.refreshSelectionVisuals();
     });
 
+    // Tappable, so phones can join a friend's room without a keyboard.
     this.add
       .bitmapText(676, btnY + 32, 'pixel_font', 'C: TYPE A CODE - INVITE WITH THE PAGE URL')
       .setOrigin(0.5)
       .setScale(1)
       .setTint(0x7f97b3)
-      .setDepth(22);
+      .setDepth(22)
+      .setInteractive({ useHandCursor: true })
+      .on('pointerdown', () => this.promptRoomCode());
 
     // Bottom-left ESC hint
     this.add
@@ -455,5 +459,14 @@ export class CharacterSelectScene extends Phaser.Scene {
 
   public override update(time: number): void {
     this.bgPanorama.tilePositionX = Math.sin(time * 0.00025) * 6;
+
+    // Gamepad: left/right picks, A or START enters, B goes back, Y toggles co-op.
+    const kb = this.input.keyboard;
+    if (virtualInput.justDown('left')) kb?.emit('keydown-LEFT');
+    if (virtualInput.justDown('right')) kb?.emit('keydown-RIGHT');
+    if (virtualInput.justDown('interact')) this.coopBtnBg.emit('pointerdown');
+    const padStart = virtualInput.justDown('menu');
+    if (virtualInput.justDown('jump') || padStart) kb?.emit('keydown-ENTER');
+    else if (virtualInput.justDown('shift')) kb?.emit('keydown-ESC');
   }
 }

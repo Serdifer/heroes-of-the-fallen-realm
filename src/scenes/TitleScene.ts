@@ -1,5 +1,6 @@
 import Phaser from 'phaser';
 import { COLORS, GAME_HEIGHT, GAME_WIDTH } from '../config/gameConfig';
+import { virtualInput } from '../input/VirtualInput';
 import { audioSystem } from '../systems/AudioSystem';
 import { musicSystem } from '../systems/MusicSystem';
 
@@ -200,6 +201,10 @@ export class TitleScene extends Phaser.Scene {
   }
 
   public override update(time: number, delta: number): void {
+    // Gamepad: A or START plays, same as ENTER.
+    const padStart = virtualInput.justDown('menu');
+    if (virtualInput.justDown('jump') || padStart) this.input.keyboard?.emit('keydown-ENTER');
+
     const dt = delta / 1000;
     this.bgPanorama.tilePositionX = Math.sin(time * 0.00025) * 6;
 
