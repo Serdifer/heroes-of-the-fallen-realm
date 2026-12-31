@@ -5,6 +5,7 @@ import { CharacterSelectScene } from './scenes/CharacterSelectScene';
 import { GameScene } from './scenes/GameScene';
 import { TitleScene } from './scenes/TitleScene';
 import { UIScene } from './scenes/UIScene';
+import { multiplayerClient } from './net/MultiplayerClient';
 
 const config: Phaser.Types.Core.GameConfig = {
   type: Phaser.AUTO,
@@ -32,4 +33,9 @@ const config: Phaser.Types.Core.GameConfig = {
   scene: [BootScene, TitleScene, CharacterSelectScene, GameScene, UIScene]
 };
 
-new Phaser.Game(config);
+const game = new Phaser.Game(config);
+
+// Dev server or ?debug: expose internals for the browser console and the end-to-end tests.
+if (import.meta.env.DEV || new URLSearchParams(window.location.search).has('debug')) {
+  Object.assign(window, { __HOTFR__: { game, multiplayerClient } });
+}

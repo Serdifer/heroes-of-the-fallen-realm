@@ -705,7 +705,7 @@ export class UIScene extends Phaser.Scene {
     }
 
     this.stageText.setText(`ACT ${hud.levelIndex + 1}: ${hud.levelName}`);
-    this.roomText.setText(`ROOM: ${hud.roomCode}  ${hud.playerCountLabel}`);
+    this.roomText.setText(hud.coopLabel);
     this.foesText.setText(`FOES ${hud.enemiesDefeated}/${hud.totalEnemies}`);
     this.updateMuteVisuals(hud.muted);
 
@@ -759,7 +759,7 @@ export class UIScene extends Phaser.Scene {
     if (hud.isDead) {
       this.overlayBox.setVisible(true);
       this.overlayTitle.setText('FALLEN IN BATTLE').setTint(0xff6b7f);
-      this.overlaySub.setText('PRESS SPACE TO RESPAWN');
+      this.overlaySub.setText(hud.respawnBlocked ? 'ALLIES STILL FIGHTING - HOLD ON' : 'PRESS SPACE TO RESPAWN');
     } else if (hud.isVictory) {
       this.overlayBox.setVisible(true);
       if (hud.hasNextLevel) {

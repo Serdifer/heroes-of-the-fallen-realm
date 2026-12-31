@@ -40,6 +40,7 @@ function applyEase(t: number, mode: ActiveFxEntry['ease']): number {
 export class VFXSystem {
   private scene: Phaser.Scene;
   private hitstopMs = 0;
+  private hitstopSuppressed = false;
   private physicsPausedForHitstop = false;
   private activeFx: ActiveFxEntry[] = [];
 
@@ -47,7 +48,18 @@ export class VFXSystem {
     this.scene = scene;
   }
 
+  /** Runs `fn` with hitstop disabled, for effects caused by other co-op players. */
+  public withoutHitstop(fn: () => void): void {
+    this.hitstopSuppressed = true;
+    try {
+      fn();
+    } finally {
+      this.hitstopSuppressed = false;
+    }
+  }
+
   public triggerHitstop(durationMs: number): void {
+    if (this.hitstopSuppressed) return;
     this.hitstopMs = Math.max(this.hitstopMs, durationMs);
     if (!this.physicsPausedForHitstop && this.scene.physics?.world) {
       this.scene.physics.world.pause();

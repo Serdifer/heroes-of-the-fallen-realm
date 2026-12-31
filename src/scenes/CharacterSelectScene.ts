@@ -1,7 +1,13 @@
 import Phaser from 'phaser';
 import { GAME_HEIGHT, GAME_WIDTH } from '../config/gameConfig';
 import { LEVELS } from '../config/levels';
-import { multiplayerClient } from '../net/MultiplayerClient';
+import {
+  generateRoomCode,
+  multiplayerClient,
+  normalizeRoomCode,
+  readRoomCodeFromUrl,
+  writeRoomCodeToUrl
+} from '../net/MultiplayerClient';
 import { audioSystem } from '../systems/AudioSystem';
 import { musicSystem } from '../systems/MusicSystem';
 import type { HeroId } from '../types/game';
@@ -91,6 +97,7 @@ export class CharacterSelectScene extends Phaser.Scene {
   private selectedHero: HeroId = 'shadow_hunter';
   private selectedLevelIndex = 0;
   private coopEnabled = false;
+  private roomCode = '';
 
   private cards: SelectCardUI[] = [];
   private stagePills: Array<{ index: number; stroke: number; activeFill: number; bg: Phaser.GameObjects.Rectangle; label: Phaser.GameObjects.BitmapText }> = [];
@@ -113,7 +120,10 @@ export class CharacterSelectScene extends Phaser.Scene {
     } else {
       this.selectedHero = 'shadow_hunter';
     }
-    this.coopEnabled = multiplayerClient.isEnabled();
+    // An invite link (?room=CODE) opens with co-op already switched on for that room.
+    const invited = readRoomCodeFromUrl();
+    this.roomCode = invited ?? multiplayerClient.getRoomCode();
+    this.coopEnabled = multiplayerClient.isEnabled() || invited !== null;
   }
 
   public create(): void {
@@ -237,8 +247,17 @@ export class CharacterSelectScene extends Phaser.Scene {
       audioSystem.unlock();
       audioSystem.playEvade();
       this.coopEnabled = !this.coopEnabled;
+      if (this.coopEnabled && !this.roomCode) this.roomCode = generateRoomCode();
+      writeRoomCodeToUrl(this.coopEnabled ? this.roomCode : null);
       this.refreshSelectionVisuals();
     });
+
+    this.add
+      .bitmapText(676, btnY + 32, 'pixel_font', 'C: TYPE A CODE - INVITE WITH THE PAGE URL')
+      .setOrigin(0.5)
+      .setScale(1)
+      .setTint(0x7f97b3)
+      .setDepth(22);
 
     // Bottom-left ESC hint
     this.add
@@ -259,6 +278,7 @@ export class CharacterSelectScene extends Phaser.Scene {
     kb?.on('keydown-FIVE', () => this.selectHero(HERO_CARDS[4].heroId));
     kb?.on('keydown-LEFT', () => this.cycleHero(-1));
     kb?.on('keydown-RIGHT', () => this.cycleHero(1));
+    kb?.on('keydown-C', () => this.promptRoomCode());
     kb?.once('keydown-ENTER', () => this.launchGame());
     kb?.once('keydown-SPACE', () => this.launchGame());
     kb?.once('keydown-ESC', () => this.scene.start('TitleScene'));
@@ -400,17 +420,32 @@ export class CharacterSelectScene extends Phaser.Scene {
 
     if (this.coopEnabled) {
       this.coopBtnBg.setFillStyle(0x163d2d, 0.96).setStrokeStyle(2, 0x62ff9e, 1);
-      this.coopBtnLabel.setText('MODE: CO-OP :3001').setTint(0x8effbd);
+      this.coopBtnLabel.setText(`CO-OP ROOM ${this.roomCode}`).setTint(0x8effbd);
     } else {
       this.coopBtnBg.setFillStyle(0x102238, 0.94).setStrokeStyle(1.5, 0x5c7c9e, 0.95);
       this.coopBtnLabel.setText('MODE: SOLO').setTint(0xcbe2f7);
     }
   }
 
+  private promptRoomCode(): void {
+    const typed = window.prompt('Room code (4-8 letters or digits)', this.roomCode);
+    // Phaser never sees the key-up events swallowed by the dialog; clear its stuck key state.
+    this.input.keyboard?.resetKeys();
+    const code = normalizeRoomCode(typed);
+    if (!code) return;
+    this.roomCode = code;
+    this.coopEnabled = true;
+    writeRoomCodeToUrl(code);
+    this.refreshSelectionVisuals();
+  }
+
   private launchGame(): void {
     audioSystem.unlock();
     audioSystem.playChime();
-    multiplayerClient.setEnabled(this.coopEnabled, '4812', this.selectedHero, this.selectedLevelIndex);
+    // A player already in this room may move the party to another Act; a newcomer adopts the room's Act.
+    const alreadyInRoom = multiplayerClient.isOnline() && multiplayerClient.getRoomCode() === this.roomCode;
+    multiplayerClient.setEnabled(this.coopEnabled, this.roomCode, this.selectedHero, this.selectedLevelIndex);
+    if (this.coopEnabled && alreadyInRoom) multiplayerClient.goToLevel(this.selectedLevelIndex);
     this.scene.start('GameScene', {
       heroId: this.selectedHero,
       levelIndex: this.selectedLevelIndex

@@ -230,6 +230,8 @@ export interface EnemyCallbacks {
   onSpawnLavaPool?: (x: number, groundY: number, damage: number, durationMs: number) => void;
   onApplyPlayerChill?: (durationMs: number) => void;
   onSpawnExplosiveRing?: (x: number, y: number, radius: number, damage: number) => void;
+  /** Fired for damage dealt by the local simulation only (never for damage replayed from the network). */
+  onDamaged?: (enemy: Enemy, amount: number, isCrit: boolean) => void;
   onDeath: (enemy: Enemy) => void;
 }
 
@@ -607,6 +609,8 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
   public readonly stats: EnemyStats;
   public readonly isBoss: boolean;
   public readonly bossVariant: BossVariant | null;
+  /** Stable id shared by every co-op client for the same level spawn; null for client-local enemies. */
+  public netId: string | null = null;
   protected rig: VisualRig;
   public hp: number;
   public maxHp: number;
@@ -978,6 +982,7 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
     this.hp = Math.max(0, this.hp - finalAmount);
     this.hitFlashMs = 115;
     this.setTintFill(0xffffff);
+    this.callbacks.onDamaged?.(this, finalAmount, isCrit);
 
     const resist = ignoreResist
       ? this.isBoss
@@ -1019,14 +1024,47 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
         this.isBoss ? 1.55 : this.hp <= 0 ? 1.2 : 0.95
       );
     }
-    this.updateHealthBar(true);
+    this.resolveHealthChange();
+    return true;
+  }
 
+  private resolveHealthChange(): void {
+    this.updateHealthBar(true);
     if (this.isBoss && this.bossPhase === 1 && this.hp > 0 && this.hp <= this.maxHp * 0.5) {
       this.triggerBossPhase2();
     }
-
     if (this.hp <= 0) this.die();
-    return true;
+  }
+
+  /** Damage dealt by another co-op player: shared health and feedback, but no knockback or stagger. */
+  public applyRemoteDamage(amount: number, isCrit: boolean): void {
+    if (this.isDead || this.bossDormant) return;
+    this.hp = Math.max(0, this.hp - amount);
+    this.hitFlashMs = 115;
+    this.setTintFill(0xffffff);
+    this.vfx.spawnDamageNumber(this.x, this.y - (this.isBoss ? 38 : 22), Math.round(amount), isCrit ? 'crit' : 'damage');
+    this.resolveHealthChange();
+  }
+
+  /** Lowers health to the host's value. Never raises it, so late or reordered snapshots cannot heal. */
+  public syncHealthFromHost(hostHp: number): void {
+    if (this.isDead || this.bossDormant || hostHp >= this.hp) return;
+    this.hp = Math.max(1, hostHp);
+    this.resolveHealthChange();
+  }
+
+  /** Another co-op client saw this enemy die: run the normal death (effects, loot, callbacks). */
+  public dieFromNetwork(): void {
+    if (this.isDead) return;
+    this.hp = 0;
+    this.die();
+  }
+
+  /** Removes an enemy that died before this client joined: no loot, effects or death callback. */
+  public removeSilently(): void {
+    if (this.isDead) return;
+    this.isDead = true;
+    this.destroy();
   }
 
   protected triggerBossPhase2(): void {

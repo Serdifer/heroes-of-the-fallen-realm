@@ -180,8 +180,9 @@ export interface HudSnapshot {
   bossHud: BossHudInfo | null;
   bossDefeated: boolean;
   abilities: AbilityCooldownState[];
-  roomCode: string;
-  playerCountLabel: string;
+  coopLabel: string;
+  /** Dead in a boss fight while allies are still alive: no respawn until a kill or a wipe. */
+  respawnBlocked: boolean;
   enemiesDefeated: number;
   totalEnemies: number;
   interactHint: string | null;
