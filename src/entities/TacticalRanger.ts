@@ -1,18 +1,15 @@
 import Phaser from 'phaser';
 import { COLORS } from '../config/gameConfig';
 import { TACTICAL_RANGER_CONFIG } from '../config/tacticalRanger';
-import { getTalentTiersForHero, getXpForLevel } from '../config/talents';
 import { audioSystem } from '../systems/AudioSystem';
 import type { VFXSystem } from '../systems/VFXSystem';
 import type {
   AbilityCooldownState,
   HeroResourceHud,
-  PlayerCarryoverState,
   TacticalRangerConfig,
   TalentId,
-  TalentTierDef,
-  UltimateChoice
 } from '../types/game';
+import { BaseHero } from './BaseHero';
 import type { Enemy } from './Enemy';
 import type { DamageKind, PlayableHero, PlayerInputState } from './Hero';
 
@@ -34,30 +31,19 @@ interface PlasmaShot {
  * Passive Give 'Em Some Pepper (4-pip splash shot), Q Penetrating Round knockback,
  * W Inspire golden atk/move speed aura, E Adrenaline Rush heal, R Hyperion gunship, SHIFT Slide.
  */
-export class TacticalRanger extends Phaser.Physics.Arcade.Sprite implements PlayableHero {
+export class TacticalRanger extends BaseHero implements PlayableHero {
   public readonly heroId = 'tactical_ranger' as const;
   public readonly heroName = 'THE TACTICAL RANGER';
   public readonly cfg: TacticalRangerConfig = TACTICAL_RANGER_CONFIG;
 
-  public baseMaxHp: number;
-  public maxHp: number;
-  public hp: number;
-  public level = 1;
-  public xp = 0;
-  public bonusDamage = 0;
-  public ultimateChoice: UltimateChoice = 'none';
   public selectedTalents = new Set<TalentId>();
-  public facingRight = true;
-  public isDead = false;
 
-  private vfx: VFXSystem;
   private getEnemies: () => Enemy[];
   private getFloorTopAt: (x: number, refBottomY: number) => number | null;
   private isSolidAt: (x: number, y: number) => boolean;
 
   private coyoteTimerMs = 0;
   private jumpBufferTimerMs = 0;
-  private dropThroughTimerMs = 0;
 
   private invulnTimerMs = 0;
   private hurtLockMs = 0;
@@ -69,9 +55,6 @@ export class TacticalRanger extends Phaser.Physics.Arcade.Sprite implements Play
   private eBufferMs = 0;
   private shiftBufferMs = 0;
 
-  private comboCount = 0;
-  private comboTimerMs = 0;
-  private readonly comboMaxMs = 3200;
 
   // Passive: 4-pip Give 'Em Some Pepper counter
   private pepperCounter = 0;
@@ -82,11 +65,6 @@ export class TacticalRanger extends Phaser.Physics.Arcade.Sprite implements Play
   private muzzleFlashMs = 0;
 
   private basicCooldownMs = 0;
-  private qCooldownMs = 0;
-  private wCooldownMs = 0;
-  private eCooldownMs = 0;
-  private rCooldownMs = 0;
-  private shiftCooldownMs = 0;
 
   private inspireMs = 0;
   private armorBuffMs = 0;
@@ -135,31 +113,6 @@ export class TacticalRanger extends Phaser.Physics.Arcade.Sprite implements Play
     this.play('tr_idle');
   }
 
-  public getCarryoverState(): PlayerCarryoverState {
-    return {
-      heroId: this.heroId,
-      level: this.level,
-      xp: this.xp,
-      bonusDamage: this.bonusDamage,
-      baseMaxHp: this.baseMaxHp,
-      ultimateChoice: this.ultimateChoice,
-      selectedTalents: Array.from(this.selectedTalents)
-    };
-  }
-
-  public applyCarryoverState(state: PlayerCarryoverState): void {
-    this.level = state.level;
-    this.xp = state.xp;
-    this.bonusDamage = state.bonusDamage;
-    this.baseMaxHp = Math.max(this.cfg.maxHp, state.baseMaxHp);
-    this.maxHp = this.baseMaxHp;
-    this.hp = this.maxHp;
-    if (!state.heroId || state.heroId === this.heroId) {
-      this.ultimateChoice = state.ultimateChoice;
-      this.selectedTalents = new Set(state.selectedTalents);
-    }
-  }
-
   public snapAboveSolidFloor(): void {
     const body = this.body as Phaser.Physics.Arcade.Body;
     if (!body || !body.enable) return;
@@ -172,30 +125,6 @@ export class TacticalRanger extends Phaser.Physics.Arcade.Sprite implements Play
     }
   }
 
-  public registerCombatHit(): void {
-    this.comboCount += 1;
-    this.comboTimerMs = this.comboMaxMs;
-  }
-
-  public getComboCount(): number {
-    return this.comboCount;
-  }
-  public getComboTimerRatio(): number {
-    return this.comboCount > 0 ? Phaser.Math.Clamp(this.comboTimerMs / this.comboMaxMs, 0, 1) : 0;
-  }
-  public getXpToNextLevel(): number {
-    return getXpForLevel(this.level);
-  }
-  public hasTalent(id: TalentId): boolean {
-    return this.selectedTalents.has(id);
-  }
-  public getPendingTalentTier(): TalentTierDef | null {
-    for (const tier of getTalentTiersForHero(this.heroId)) {
-      if (this.level < tier.unlockLevel) continue;
-      if (!tier.options.some((opt) => this.selectedTalents.has(opt.id))) return tier;
-    }
-    return null;
-  }
   public chooseTalent(id: TalentId): boolean {
     const pending = this.getPendingTalentTier();
     if (!pending) return false;
@@ -251,37 +180,9 @@ export class TacticalRanger extends Phaser.Physics.Arcade.Sprite implements Play
     }
   }
 
-  public isDropThroughActive(): boolean {
-    return this.dropThroughTimerMs > 0;
-  }
   public isPhasingThroughEnemies(): boolean {
     return this.slideMs > 0 || this.invulnTimerMs > 0;
   }
-  public isDemonFormActive(): boolean {
-    return false;
-  }
-  public getDemonFormRemainingMs(): number {
-    return 0;
-  }
-  public getDemonDurationMs(): number {
-    return 1;
-  }
-  public isEvasionActive(): boolean {
-    return false;
-  }
-  public getEvasionRemainingMs(): number {
-    return 0;
-  }
-  public getSweepBuffRemainingMs(): number {
-    return 0;
-  }
-  public getImmolationRemainingMs(): number {
-    return 0;
-  }
-  public getHuntTargetingMs(): number {
-    return 0;
-  }
-
   public getPortraitKey(): string {
     return 'hud_portrait_ranger';
   }
@@ -305,24 +206,6 @@ export class TacticalRanger extends Phaser.Physics.Arcade.Sprite implements Play
       color: 0xffae33,
       fullColor: 0xffe97a
     };
-  }
-
-  public heal(amount: number, showNumber = true): void {
-    if (this.isDead || amount <= 0) return;
-    const prev = this.hp;
-    this.hp = Math.min(this.maxHp, this.hp + amount);
-    const gained = this.hp - prev;
-    if (gained > 0 && showNumber) {
-      this.vfx.spawnDamageNumber(this.x, this.y - 24, gained, 'heal');
-    }
-  }
-
-  public reduceAllCooldowns(amountMs: number): void {
-    this.qCooldownMs = Math.max(0, this.qCooldownMs - amountMs);
-    this.wCooldownMs = Math.max(0, this.wCooldownMs - amountMs);
-    this.eCooldownMs = Math.max(0, this.eCooldownMs - amountMs);
-    this.rCooldownMs = Math.max(0, this.rCooldownMs - amountMs);
-    this.shiftCooldownMs = Math.max(0, this.shiftCooldownMs - amountMs);
   }
 
   public respawnAt(x: number, y: number): void {

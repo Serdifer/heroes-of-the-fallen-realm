@@ -1,17 +1,14 @@
 import Phaser from 'phaser';
 import { COLORS } from '../config/gameConfig';
 import { STONE_GUARDIAN_CONFIG } from '../config/stoneGuardian';
-import { getTalentTiersForHero, getXpForLevel } from '../config/talents';
 import { audioSystem } from '../systems/AudioSystem';
 import type { VFXSystem } from '../systems/VFXSystem';
 import type {
   AbilityCooldownState,
-  PlayerCarryoverState,
   StoneGuardianConfig,
   TalentId,
-  TalentTierDef,
-  UltimateChoice
 } from '../types/game';
+import { BaseHero } from './BaseHero';
 import type { Enemy } from './Enemy';
 import type { DamageKind, PlayableHero, PlayerInputState } from './Hero';
 
@@ -35,30 +32,19 @@ interface EchoClap {
  * W Thunder Clap slow shockwave, E Dwarf Toss armored leap-slam,
  * R Avatar stone giant transformation, SHIFT Iron Guard dash.
  */
-export class StoneGuardian extends Phaser.Physics.Arcade.Sprite implements PlayableHero {
+export class StoneGuardian extends BaseHero implements PlayableHero {
   public readonly heroId = 'stone_guardian' as const;
   public readonly heroName = 'THE STONE GUARDIAN';
   public readonly cfg: StoneGuardianConfig = STONE_GUARDIAN_CONFIG;
 
-  public baseMaxHp: number;
-  public maxHp: number;
-  public hp: number;
-  public level = 1;
-  public xp = 0;
-  public bonusDamage = 0;
-  public ultimateChoice: UltimateChoice = 'none';
   public selectedTalents = new Set<TalentId>();
-  public facingRight = true;
-  public isDead = false;
 
-  private vfx: VFXSystem;
   private getEnemies: () => Enemy[];
   private getFloorTopAt: (x: number, refBottomY: number) => number | null;
   private isSolidAt: (x: number, y: number) => boolean;
 
   private coyoteTimerMs = 0;
   private jumpBufferTimerMs = 0;
-  private dropThroughTimerMs = 0;
   private timeSinceDamageMs = 4000;
   private regenCarry = 0;
   private regenPulseMs = 0;
@@ -73,16 +59,8 @@ export class StoneGuardian extends Phaser.Physics.Arcade.Sprite implements Playa
   private eBufferMs = 0;
   private shiftBufferMs = 0;
 
-  private comboCount = 0;
-  private comboTimerMs = 0;
-  private readonly comboMaxMs = 3200;
 
   private basicCooldownMs = 0;
-  private qCooldownMs = 0;
-  private wCooldownMs = 0;
-  private eCooldownMs = 0;
-  private rCooldownMs = 0;
-  private shiftCooldownMs = 0;
 
   private avatarMs = 0;
   private tossMs = 0;
@@ -128,31 +106,6 @@ export class StoneGuardian extends Phaser.Physics.Arcade.Sprite implements Playa
     this.play('sg_idle');
   }
 
-  public getCarryoverState(): PlayerCarryoverState {
-    return {
-      heroId: this.heroId,
-      level: this.level,
-      xp: this.xp,
-      bonusDamage: this.bonusDamage,
-      baseMaxHp: this.baseMaxHp,
-      ultimateChoice: this.ultimateChoice,
-      selectedTalents: Array.from(this.selectedTalents)
-    };
-  }
-
-  public applyCarryoverState(state: PlayerCarryoverState): void {
-    this.level = state.level;
-    this.xp = state.xp;
-    this.bonusDamage = state.bonusDamage;
-    this.baseMaxHp = Math.max(this.cfg.maxHp, state.baseMaxHp);
-    this.maxHp = this.baseMaxHp;
-    this.hp = this.maxHp;
-    if (!state.heroId || state.heroId === this.heroId) {
-      this.ultimateChoice = state.ultimateChoice;
-      this.selectedTalents = new Set(state.selectedTalents);
-    }
-  }
-
   private getCurrentScale(): number {
     return this.avatarMs > 0 ? this.cfg.rAbility.scaleMultiplier : 1;
   }
@@ -171,35 +124,6 @@ export class StoneGuardian extends Phaser.Physics.Arcade.Sprite implements Playa
       body.updateFromGameObject();
       if (body.velocity.y > 0) body.setVelocityY(0);
     }
-  }
-
-  public registerCombatHit(): void {
-    this.comboCount += 1;
-    this.comboTimerMs = this.comboMaxMs;
-  }
-
-  public getComboCount(): number {
-    return this.comboCount;
-  }
-
-  public getComboTimerRatio(): number {
-    return this.comboCount > 0 ? Phaser.Math.Clamp(this.comboTimerMs / this.comboMaxMs, 0, 1) : 0;
-  }
-
-  public getXpToNextLevel(): number {
-    return getXpForLevel(this.level);
-  }
-
-  public hasTalent(id: TalentId): boolean {
-    return this.selectedTalents.has(id);
-  }
-
-  public getPendingTalentTier(): TalentTierDef | null {
-    for (const tier of getTalentTiersForHero(this.heroId)) {
-      if (this.level < tier.unlockLevel) continue;
-      if (!tier.options.some((opt) => this.selectedTalents.has(opt.id))) return tier;
-    }
-    return null;
   }
 
   public chooseTalent(id: TalentId): boolean {
@@ -254,37 +178,8 @@ export class StoneGuardian extends Phaser.Physics.Arcade.Sprite implements Playa
     }
   }
 
-  public isDropThroughActive(): boolean {
-    return this.dropThroughTimerMs > 0;
-  }
-
   public isPhasingThroughEnemies(): boolean {
     return this.guardMs > 0 || this.tossMs > 0 || this.invulnTimerMs > 0;
-  }
-
-  public isDemonFormActive(): boolean {
-    return false;
-  }
-  public getDemonFormRemainingMs(): number {
-    return 0;
-  }
-  public getDemonDurationMs(): number {
-    return 1;
-  }
-  public isEvasionActive(): boolean {
-    return false;
-  }
-  public getEvasionRemainingMs(): number {
-    return 0;
-  }
-  public getSweepBuffRemainingMs(): number {
-    return 0;
-  }
-  public getImmolationRemainingMs(): number {
-    return 0;
-  }
-  public getHuntTargetingMs(): number {
-    return 0;
   }
 
   public getPortraitKey(): string {
@@ -300,24 +195,6 @@ export class StoneGuardian extends Phaser.Physics.Arcade.Sprite implements Playa
 
   public getHeroResourceHud(): null {
     return null;
-  }
-
-  public heal(amount: number, showNumber = true): void {
-    if (this.isDead || amount <= 0) return;
-    const prev = this.hp;
-    this.hp = Math.min(this.maxHp, this.hp + amount);
-    const gained = this.hp - prev;
-    if (gained > 0 && showNumber) {
-      this.vfx.spawnDamageNumber(this.x, this.y - 24, gained, 'heal');
-    }
-  }
-
-  public reduceAllCooldowns(amountMs: number): void {
-    this.qCooldownMs = Math.max(0, this.qCooldownMs - amountMs);
-    this.wCooldownMs = Math.max(0, this.wCooldownMs - amountMs);
-    this.eCooldownMs = Math.max(0, this.eCooldownMs - amountMs);
-    this.rCooldownMs = Math.max(0, this.rCooldownMs - amountMs);
-    this.shiftCooldownMs = Math.max(0, this.shiftCooldownMs - amountMs);
   }
 
   public respawnAt(x: number, y: number): void {

@@ -76,7 +76,7 @@ const until = (page, fn, arg) =>
       return new Function('s', 'mp', 'a', `return (${source})(s, mp, a)`)(game.scene.getScene('GameScene'), multiplayerClient, a);
     },
     [fn.toString(), arg],
-    { timeout: 8000 }
+    { timeout: 20_000 }
   );
 
 test('two players share enemies, switches, the boss fight and Act changes', { skip, timeout: 90_000 }, async () => {
@@ -195,5 +195,82 @@ test('solo play never opens a socket', { skip, timeout: 30_000 }, async () => {
   assert.ok((await scene(page, (s) => s.player.x)) > startX + 40, 'hero moved right');
   assert.deepEqual(errors, []);
   assert.deepEqual(sockets, []);
+  await context.close();
+});
+
+test('every hero fights, levels up, dies, respawns and carries over to the next Act', { skip, timeout: 240_000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1024, height: 576 } });
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  await page.goto(`${baseUrl}/?debug`);
+  await page.waitForFunction(() => window.__HOTFR__?.game.scene.isActive('TitleScene'));
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => window.__HOTFR__.game.scene.isActive('CharacterSelectScene'));
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => window.__HOTFR__.game.scene.isActive('GameScene'));
+
+  for (const heroId of ['shadow_hunter', 'frost_sorceress', 'stone_guardian', 'demon_archer', 'tactical_ranger']) {
+    await scene(page, (s, mp, id) => s.scene.restart({ heroId: id, levelIndex: 0 }), heroId);
+    await until(page, (s, mp, id) => s.player?.heroId === id && s.player.active && s.levelIndex === 0, heroId);
+
+    // Every ability key, next to an enemy so hits, projectiles and combo tracking all run.
+    await scene(page, (s) => {
+      const e = s.enemies.find((en) => !en.isBoss);
+      s.player.setPosition(e.x - 70, e.y - 20);
+      s.player.snapAboveSolidFloor();
+    });
+    // Software-rendered frames make each key press slow, so one press per ability is enough.
+    for (const key of ['j', 'q', 'w', 'e', 'r', 'Shift']) {
+      await page.keyboard.press(key);
+      await page.waitForTimeout(120);
+    }
+
+    const stats = await scene(page, (s) => {
+      const p = s.player;
+      const levelBefore = p.level;
+      p.gainXp(100000);
+      let picked = 0;
+      for (let tier = p.getPendingTalentTier(); tier; tier = p.getPendingTalentTier()) {
+        if (!p.chooseTalent(tier.options[0].id)) break;
+        picked += 1;
+      }
+      p.takeDamage(1, p.x - 10, 'hazard');
+      p.heal(5);
+      p.reduceAllCooldowns(60000);
+      p.registerCombatHit();
+      return {
+        leveled: p.level > levelBefore,
+        picked,
+        combo: p.getComboCount(),
+        hpOk: p.hp > 0 && p.hp <= p.maxHp,
+        abilities: p.getAbilityStates().length,
+        carry: p.getCarryoverState().heroId
+      };
+    });
+    assert.equal(stats.leveled, true, `${heroId} levels up`);
+    assert.ok(stats.picked > 0, `${heroId} picks talents`);
+    assert.ok(stats.combo >= 1, `${heroId} tracks combo`);
+    assert.equal(stats.hpOk, true);
+    assert.ok(stats.abilities >= 4);
+
+    // Retried every frame: hit invulnerability and defensive abilities legitimately block a single blow.
+    await until(page, (s) => {
+      s.player.takeDamage(99999, s.player.x, 'hazard');
+      return s.player.isDead;
+    });
+    await scene(page, (s) => s.handleRespawn());
+    await until(page, (s) => !s.player.isDead && s.player.hp > 0);
+
+    const level = await scene(page, (s) => {
+      const lv = s.player.level;
+      s.advanceToNextLevel();
+      return lv;
+    });
+    await until(page, (s, mp, a) => s.levelIndex === 1 && s.player.heroId === a.heroId && s.player.level >= a.level, { heroId, level });
+    await page.waitForTimeout(300);
+  }
+
+  assert.deepEqual(errors, []);
   await context.close();
 });
