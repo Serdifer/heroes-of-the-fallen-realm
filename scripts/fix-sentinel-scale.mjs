@@ -1,25 +1,135 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import jpeg from 'jpeg-js';
 import { PNG } from 'pngjs';
 
-const SHEET_PATH = path.resolve('public/assets/enemy_sentinel_sheet.png');
-const FRAME_W = 100;
-const FRAME_H = 94;
-const FEET_Y = 91;
+const ROOT = path.resolve(import.meta.dirname, '..');
+const DEFAULT_RAW =
+  process.env.HOTFR_RAW_DIR
+    ? path.join(process.env.HOTFR_RAW_DIR, 'enemies_sprite_sheet_v2_1798638380132.jpg')
+    : path.join(
+        'C:\\Users\\david\\.gemini\\antigravity\\brain\\24e45b48-8528-4b2d-8c97-e6e566c7683d',
+        'enemies_sprite_sheet_v2_1798638380132.jpg'
+      );
+const OUT_PATH = path.join(ROOT, 'public/assets/enemy_sentinel_sheet.png');
 
-function cropFrame(sheet, frameIndex) {
-  const data = new Uint8Array(FRAME_W * FRAME_H * 4);
-  for (let y = 0; y < FRAME_H; y++) {
-    for (let x = 0; x < FRAME_W; x++) {
-      const si = (y * sheet.width + (frameIndex * FRAME_W + x)) * 4;
-      const di = (y * FRAME_W + x) * 4;
-      data[di] = sheet.data[si];
-      data[di + 1] = sheet.data[si + 1];
-      data[di + 2] = sheet.data[si + 2];
-      data[di + 3] = sheet.data[si + 3];
+const FRAME_W = 100;
+const FRAME_H = 108;
+const FEET_Y = 105;
+const TARGET_POSE0_H = 90;
+
+function isMagentaBg(r, g, b) {
+  return r > 155 && b > 155 && g < 130 && r - g > 50 && b - g > 50;
+}
+
+function chromaKeyMagenta(raw) {
+  const { width, height, data } = raw;
+  const out = new Uint8Array(width * height * 4);
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    if (isMagentaBg(r, g, b)) {
+      out[i] = 0;
+      out[i + 1] = 0;
+      out[i + 2] = 0;
+      out[i + 3] = 0;
+    } else {
+      out[i] = r;
+      out[i + 1] = g;
+      out[i + 2] = b;
+      out[i + 3] = 255;
     }
   }
-  return { width: FRAME_W, height: FRAME_H, data };
+  // Spill cleanup on edge pixels adjacent to transparency
+  const cleaned = new Uint8Array(out);
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const idx = (y * width + x) * 4;
+      if (out[idx + 3] === 0) continue;
+      let touchesTrans = false;
+      for (let dy = -1; dy <= 1 && !touchesTrans; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (out[((y + dy) * width + (x + dx)) * 4 + 3] === 0) {
+            touchesTrans = true;
+            break;
+          }
+        }
+      }
+      if (!touchesTrans) continue;
+      const r = out[idx];
+      const g = out[idx + 1];
+      const b = out[idx + 2];
+      // Desaturate purplish/magenta fringe pixels
+      if (r - g > 28 && b - g > 28 && r > 90 && b > 90) {
+        cleaned[idx + 3] = 0;
+      } else if (r > g + 15 && b > g + 15) {
+        const cap = Math.round(g + 12);
+        cleaned[idx] = Math.min(r, cap);
+        cleaned[idx + 2] = Math.min(b, cap);
+      }
+    }
+  }
+  return { width, height, data: cleaned };
+}
+
+function crop(img, sx, sy, w, h) {
+  const data = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const si = ((sy + y) * img.width + (sx + x)) * 4;
+      const di = (y * w + x) * 4;
+      data[di] = img.data[si];
+      data[di + 1] = img.data[si + 1];
+      data[di + 2] = img.data[si + 2];
+      data[di + 3] = img.data[si + 3];
+    }
+  }
+  return { width: w, height: h, data };
+}
+
+function keepMainComponents(img, minSize = 40) {
+  const { width, height, data } = img;
+  const visited = new Uint8Array(width * height);
+  const keep = new Uint8Array(width * height);
+  const queue = new Int32Array(width * height);
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const start = y * width + x;
+      if (visited[start] || data[start * 4 + 3] === 0) continue;
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = start;
+      visited[start] = 1;
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % width;
+        const cy = (cur - cx) / width;
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = cy + dy;
+          if (ny < 0 || ny >= height) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = cx + dx;
+            if (nx < 0 || nx >= width) continue;
+            const n = ny * width + nx;
+            if (!visited[n] && data[n * 4 + 3] > 0) {
+              visited[n] = 1;
+              queue[tail++] = n;
+            }
+          }
+        }
+      }
+      if (tail >= minSize) {
+        for (let i = 0; i < tail; i++) keep[queue[i]] = 1;
+      }
+    }
+  }
+  const out = new Uint8Array(data);
+  for (let i = 0; i < width * height; i++) {
+    if (!keep[i]) out[i * 4 + 3] = 0;
+  }
+  return { width, height, data: out };
 }
 
 function getBounds(img) {
@@ -44,18 +154,7 @@ function getBounds(img) {
 function trim(img) {
   const b = getBounds(img);
   if (!b) return img;
-  const data = new Uint8Array(b.w * b.h * 4);
-  for (let y = 0; y < b.h; y++) {
-    for (let x = 0; x < b.w; x++) {
-      const si = ((b.minY + y) * img.width + (b.minX + x)) * 4;
-      const di = (y * b.w + x) * 4;
-      data[di] = img.data[si];
-      data[di + 1] = img.data[si + 1];
-      data[di + 2] = img.data[si + 2];
-      data[di + 3] = img.data[si + 3];
-    }
-  }
-  return { width: b.w, height: b.h, data };
+  return crop(img, b.minX, b.minY, b.w, b.h);
 }
 
 function resizeCrispArea(img, targetW, targetH) {
@@ -104,7 +203,7 @@ function resizeCrispArea(img, targetW, targetH) {
 
       const di = (y * targetW + x) * 4;
       if (opCount >= total * 0.42) {
-        if (darkCount >= opCount * 0.52) {
+        if (darkCount >= opCount * 0.5) {
           data[di] = Math.round(drSum / darkCount);
           data[di + 1] = Math.round(dgSum / darkCount);
           data[di + 2] = Math.round(dbSum / darkCount);
@@ -123,16 +222,6 @@ function resizeCrispArea(img, targetW, targetH) {
 }
 
 function pasteBottomCenter(sheet, frameIndex, img) {
-  // Clear frame region
-  for (let y = 0; y < FRAME_H; y++) {
-    for (let x = 0; x < FRAME_W; x++) {
-      const di = (y * sheet.width + (frameIndex * FRAME_W + x)) * 4;
-      sheet.data[di] = 0;
-      sheet.data[di + 1] = 0;
-      sheet.data[di + 2] = 0;
-      sheet.data[di + 3] = 0;
-    }
-  }
   const ox = Math.floor((FRAME_W - img.width) / 2);
   const oy = FEET_Y - img.height + 1;
   for (let y = 0; y < img.height; y++) {
@@ -151,30 +240,36 @@ function pasteBottomCenter(sheet, frameIndex, img) {
   }
 }
 
-const raw = fs.readFileSync(SHEET_PATH);
-const png = PNG.sync.read(raw);
+const raw = jpeg.decode(fs.readFileSync(DEFAULT_RAW), { useTArray: true });
+const keyed = chromaKeyMagenta(raw);
+const colW = Math.floor(keyed.width / 3);
+const rowH = Math.floor(keyed.height * 0.41);
 
-const f0b = getBounds(cropFrame(png, 0));
-const f1 = trim(cropFrame(png, 1));
-const f2 = trim(cropFrame(png, 2));
+const poses = [];
+for (let c = 0; c < 3; c++) {
+  const sp = trim(keepMainComponents(crop(keyed, c * colW, 0, colW, rowH), 50));
+  poses.push(sp);
+}
 
-console.log('Before:', { f0: f0b, f1: { w: f1.width, h: f1.height }, f2: { w: f2.width, h: f2.height } });
+// ONE uniform scale factor across all 3 poses so body/head/boots stay identical
+const scale = TARGET_POSE0_H / poses[0].height;
+console.log('Raw sentinel poses:', poses.map((p) => `${p.width}x${p.height}`));
+console.log('Uniform scale factor:', scale.toFixed(4));
 
-// Idempotency guard: only rescale if frame 2 is currently taller than 76px
-if (f2.height > 76) {
-  const f1Scale = Math.min(1.04, 98 / f1.width, 92 / f1.height);
-  const f1Resized = resizeCrispArea(f1, Math.round(f1.width * f1Scale), Math.round(f1.height * f1Scale));
-  pasteBottomCenter(png, 1, f1Resized);
+const out = new PNG({ width: FRAME_W * 3, height: FRAME_H });
+out.data.fill(0);
 
-  const f2Scale = 0.76;
-  const f2Resized = resizeCrispArea(f2, Math.round(f2.width * f2Scale), Math.round(f2.height * f2Scale));
-  pasteBottomCenter(png, 2, f2Resized);
+for (let i = 0; i < 3; i++) {
+  const tw = Math.round(poses[i].width * scale);
+  const th = Math.round(poses[i].height * scale);
+  const resized = resizeCrispArea(poses[i], tw, th);
+  pasteBottomCenter(out, i, resized);
+}
 
-  fs.writeFileSync(SHEET_PATH, PNG.sync.write(png));
-  console.log('Rescaled successfully:', {
-    f1: { w: f1Resized.width, h: f1Resized.height },
-    f2: { w: f2Resized.width, h: f2Resized.height }
-  });
-} else {
-  console.log('Already scaled (f2.height <= 76), skipping.');
+fs.writeFileSync(OUT_PATH, PNG.sync.write(out));
+console.log(`Saved ${OUT_PATH} (${out.width}x${out.height})`);
+
+for (let f = 0; f < 3; f++) {
+  const b = getBounds(crop(out, f * FRAME_W, 0, FRAME_W, FRAME_H));
+  console.log(`frame ${f}: bbox=(${b.minX},${b.minY})..(${b.maxX},${b.maxY}) size=${b.w}x${b.h}`);
 }

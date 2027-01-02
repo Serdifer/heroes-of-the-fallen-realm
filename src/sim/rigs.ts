@@ -69,7 +69,7 @@ const ARCHETYPE_RIGS: Partial<Record<EnemyArchetype, Rig>> = {
 const TYPE_RIGS: Record<EnemyType, Rig> = {
   crawler: rig('enemy_crawler', ['crawler_walk', 'crawler_windup', 'crawler_lunge', 'crawler_hurt'], 21, 48, 32, 14, 13),
   wisp: rig('enemy_wisp', ['wisp_float', 'wisp_charge', 'wisp_cast', 'wisp_hurt'], 0, 34, 40, 20, 11),
-  sentinel: rig('enemy_sentinel', ['sentinel_walk', 'sentinel_windup', 'sentinel_slam', 'sentinel_hurt'], 44, 46, 74, 27, 17)
+  sentinel: rig('enemy_sentinel', ['sentinel_walk', 'sentinel_windup', 'sentinel_slam', 'sentinel_hurt'], 51, 46, 74, 27, 31)
 };
 
 export function resolveRig(type: EnemyType, archetype: EnemyArchetype, bossVariant: BossVariant | null): Rig {

@@ -237,9 +237,9 @@ export class BootScene extends Phaser.Scene {
     });
 
     // Enemy & Custom Boss Spritesheets
-    this.load.spritesheet('enemy_sentinel', '/assets/enemy_sentinel_sheet.png', {
+    this.load.spritesheet('enemy_sentinel', '/assets/enemy_sentinel_sheet.png?v=19', {
       frameWidth: 100,
-      frameHeight: 94
+      frameHeight: 108
     });
     this.load.spritesheet('enemy_crawler', '/assets/enemy_crawler_sheet.png', {
       frameWidth: 76,
